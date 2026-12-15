@@ -661,6 +661,107 @@ public static class NativeMethods
         return true;
     }
 
+    internal static bool TryGetClientScreenRect(IntPtr hWnd, out RECT screenRect)
+    {
+        screenRect = default;
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd) || IsIconic(hWnd))
+        {
+            return false;
+        }
+
+        if (!GetClientRect(hWnd, out var rc))
+        {
+            return false;
+        }
+
+        int width = rc.Right - rc.Left;
+        int height = rc.Bottom - rc.Top;
+        if (width <= 0 || height <= 0)
+        {
+            return false;
+        }
+
+        var origin = new POINT { X = rc.Left, Y = rc.Top };
+        if (!ClientToScreen(hWnd, ref origin))
+        {
+            return false;
+        }
+
+        screenRect = new RECT
+        {
+            Left = origin.X,
+            Top = origin.Y,
+            Right = origin.X + width,
+            Bottom = origin.Y + height
+        };
+        return true;
+    }
+
+    internal static bool TryGetWindowScreenRect(IntPtr hWnd, out RECT screenRect)
+    {
+        screenRect = default;
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd) || IsIconic(hWnd))
+        {
+            return false;
+        }
+
+        if (!GetWindowRect(hWnd, out var rc) || rc.Right <= rc.Left || rc.Bottom <= rc.Top)
+        {
+            return false;
+        }
+
+        screenRect = rc;
+        return true;
+    }
+
+    internal static bool TryGetCapturableWindowRect(IntPtr hWnd, out RECT rect)
+    {
+        rect = default;
+        if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
+        if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsCloaked(hWnd)) return false;
+        if (!GetWindowRect(hWnd, out var wr)) return false;
+
+        int w = wr.Right - wr.Left;
+        int h = wr.Bottom - wr.Top;
+        if (w < MinimumScreenshotDimension ||
+            h < MinimumScreenshotDimension ||
+            ((long)w * h) < MinimumScreenshotArea)
+        {
+            return false;
+        }
+
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw <= 0 || vh <= 0)
+        {
+            vx = 0;
+            vy = 0;
+            vw = GetSystemMetrics(SM_CXSCREEN);
+            vh = GetSystemMetrics(SM_CYSCREEN);
+        }
+
+        if (vw > 0 && vh > 0)
+        {
+            int left = Math.Max(wr.Left, vx);
+            int top = Math.Max(wr.Top, vy);
+            int right = Math.Min(wr.Right, vx + vw);
+            int bottom = Math.Min(wr.Bottom, vy + vh);
+            int iw = right - left;
+            int ih = bottom - top;
+            if (iw < MinimumScreenshotDimension ||
+                ih < MinimumScreenshotDimension ||
+                ((long)iw * ih) < MinimumScreenshotArea)
+            {
+                return false;
+            }
+        }
+
+        rect = wr;
+        return true;
+    }
+
     public readonly record struct ClickTargetInfo(
         bool Ok,
         IntPtr TargetHwnd,

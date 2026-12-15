@@ -9,8 +9,8 @@ public static class SwaggerDocHelper
   "openapi": "3.0.3",
   "info": {
     "title": "TerkirdoComputer REST & WebSocket Real-Time I/O API",
-    "description": "Zero-Dependency Windows Computer Use & Pure Real-Time I/O Engine (24-Tool Suite) REST + Full-Duplex WebSocket Daemon by Terukirdo.",
-    "version": "2.0.0"
+    "description": "Zero-Dependency Windows Computer Use & Pure Real-Time I/O Engine (25-Tool Suite) REST + Full-Duplex WebSocket Daemon by Terukirdo.",
+    "version": "2.1.0"
   },
   "servers": [
     {
@@ -78,18 +78,48 @@ public static class SwaggerDocHelper
     },
     "/api/apps": {
       "get": {
-        "summary": "List Running GUI Applications",
+        "summary": "List Running GUI Applications (Legacy Lines + Structured PID Items)",
+        "description": "Returns backward-compatible formatted lines ('apps', 'raw') alongside zero-parsing structured 'items' (pid, target, processName, windowTitle, hwnd) for deterministic PID targeting.",
         "responses": {
-          "200": { "description": "List of running top-level applications" }
+          "200": {
+            "description": "List of running top-level applications",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["apps", "items", "raw"],
+                  "properties": {
+                    "apps": { "type": "array", "items": { "type": "string" } },
+                    "raw": { "type": "string" },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["pid", "target", "processName", "windowTitle", "hwnd"],
+                        "properties": {
+                          "pid": { "type": "integer", "minimum": 1 },
+                          "target": { "type": "string", "example": "pid:12345" },
+                          "processName": { "type": "string" },
+                          "windowTitle": { "type": "string" },
+                          "hwnd": { "type": "string", "example": "0x1203A4" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
-    "/api/apps/{query}/state": {
+    "/api/apps/state": {
       "get": {
-        "summary": "Get Application UI & Game Canvas Snapshot",
-        "description": "Returns window bounds, client bounds/offset, window state flags, UI Automation tree, and Base64 screenshot (PNG or JPEG per OcuConfig, with optional client_only pure game canvas crop and ROI).",
+        "summary": "Get Application UI & Game Canvas Snapshot by Query PID or App Name",
+        "description": "Concatenation-free query-parameter alias for getting an application's window/client bounds, UI Automation tree, and Base64 screenshot using ?pid=<id> (from GET /api/apps items[i].pid) or ?app=<name>.",
         "parameters": [
-          { "name": "query", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Process name, window title, numeric PID, or strict 'pid:<id>'" },
+          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Strict target integer PID from GET /api/apps items[i].pid (recommended)" },
+          { "name": "app", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Process name, window title, numeric PID, or strict 'pid:<id>'" },
           { "name": "text_limit", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Max characters (integer or 'max')" },
           { "name": "max_tree_nodes", "in": "query", "required": false, "schema": { "type": "integer", "default": 1200 } },
           { "name": "max_tree_depth", "in": "query", "required": false, "schema": { "type": "integer", "default": 64 } },
@@ -100,7 +130,35 @@ public static class SwaggerDocHelper
           { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI X coordinate in pixels" },
           { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI Y coordinate in pixels" },
           { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI width in pixels (> 0)" },
-          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI height in pixels (> 0)" }
+          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI height in pixels (> 0)" },
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
+        ],
+        "responses": {
+          "200": { "description": "Application snapshot JSON" },
+          "400": { "description": "Missing or invalid arguments (RFC 7807 ProblemDetails)" },
+          "404": { "description": "Application not found (RFC 7807 ProblemDetails)" }
+        }
+      }
+    },
+    "/api/apps/{query}/state": {
+      "get": {
+        "summary": "Get Application UI & Game Canvas Snapshot",
+        "description": "Returns window bounds, client bounds/offset, window state flags, UI Automation tree, and Base64 screenshot (PNG or JPEG per OcuConfig, with optional client_only pure game canvas crop and ROI).",
+        "parameters": [
+          { "name": "query", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Process name, window title, numeric PID, or strict 'pid:<id>'" },
+          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Optional strict integer PID override" },
+          { "name": "text_limit", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Max characters (integer or 'max')" },
+          { "name": "max_tree_nodes", "in": "query", "required": false, "schema": { "type": "integer", "default": 1200 } },
+          { "name": "max_tree_depth", "in": "query", "required": false, "schema": { "type": "integer", "default": 64 } },
+          { "name": "include_ax", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "Set false to skip UI Automation tree traversal and return screenshot only" },
+          { "name": "include_screenshot", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "Set false to skip screenshot capture for fast UIA-only queries" },
+          { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, captures pure client canvas excluding title bar and DWM shadow borders" },
+          { "name": "window_placement", "in": "query", "required": false, "schema": { "type": "string", "enum": ["keep", "agent_display", "restore"], "default": "keep" }, "description": "Window placement policy for this observation" },
+          { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI X coordinate in pixels" },
+          { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI Y coordinate in pixels" },
+          { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI width in pixels (> 0)" },
+          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI height in pixels (> 0)" },
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
         ],
         "responses": {
           "200": { "description": "Application snapshot JSON" },
@@ -109,19 +167,21 @@ public static class SwaggerDocHelper
         }
       }
     },
-    "/api/apps/{query}/screenshot": {
+    "/api/apps/screenshot": {
       "get": {
-        "summary": "Get Raw Window, Client Canvas, or ROI Screenshot",
-        "description": "Returns raw image/png or image/jpeg binary stream directly without Base64 roundtrip, supporting client_only pure game canvas crop and optional ROI.",
+        "summary": "Get Raw Window, Client Canvas, or ROI Screenshot by Query PID or App Name",
+        "description": "Concatenation-free query-parameter alias returning raw image/png or image/jpeg binary stream directly using ?pid=<id> (from GET /api/apps items[i].pid) or ?app=<name>, supporting client_only, optional ROI, and ensure_fresh_after_focus.",
         "parameters": [
-          { "name": "query", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Strict target integer PID from GET /api/apps items[i].pid (recommended)" },
+          { "name": "app", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Process name, window title, numeric PID, or strict 'pid:<id>'" },
           { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
           { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
-          { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } }
+          { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } },
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
         ],
         "responses": {
           "200": {
@@ -135,7 +195,40 @@ public static class SwaggerDocHelper
               }
             }
           },
-          "400": { "description": "Invalid ROI or format arguments" },
+          "400": { "description": "Missing/invalid target PID or ROI/format arguments (RFC 7807 ProblemDetails)" },
+          "404": { "description": "Application not found or screenshot unavailable" }
+        }
+      }
+    },
+    "/api/apps/{query}/screenshot": {
+      "get": {
+        "summary": "Get Raw Window, Client Canvas, or ROI Screenshot",
+        "description": "Returns raw image/png or image/jpeg binary stream directly without Base64 roundtrip, supporting client_only pure game canvas crop, optional ROI, and ensure_fresh_after_focus.",
+        "parameters": [
+          { "name": "query", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
+          { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } },
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Direct image stream (PNG or JPEG)",
+            "content": {
+              "image/png": {
+                "schema": { "type": "string", "format": "binary" }
+              },
+              "image/jpeg": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "400": { "description": "Invalid pid, ROI, or format arguments" },
           "404": { "description": "Application not found or screenshot unavailable" }
         }
       }
@@ -150,7 +243,6 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -251,10 +343,57 @@ public static class SwaggerDocHelper
         }
       }
     },
+    "/api/actions/timeslices": {
+      "post": {
+        "summary": "Execute Stateful QPC-Scheduled Multi-Input Timeslices (Set-Diff, FocusInterlock & PanicBrake)",
+        "description": "Executes 1..600 fixed/variable-cadence slices (8..1000ms per slice, <= 30s batch cap) with Set-Diff hold continuity, intra-slice tap pulses, zero-remainder SplitEvenly 3D deltas, 2D client/window/screen coordinates, non-blocking post-ActionLock handoff_grace_ms, PID-aware FocusInterlock, ensure_fresh_after_focus, and Ctrl+F12 PanicBrake safety.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["slices"],
+                "properties": {
+                  "app": { "type": "string" },
+                  "pid": { "type": "integer", "minimum": 1 },
+                  "method": { "type": "string", "enum": ["hardware", "global", "stealth", "app_post", "auto"], "default": "hardware" },
+                  "coordinate_space": { "type": "string", "enum": ["client", "window", "screen"] },
+                  "slice_ms": { "type": "number", "minimum": 8.0, "maximum": 1000.0, "default": 33.3333 },
+                  "tap_ms": { "type": "number" },
+                  "total_delta_x": { "type": "number" },
+                  "total_delta_y": { "type": "number" },
+                  "focus_policy": { "type": "string", "enum": ["abort", "pause_and_resume"], "default": "abort" },
+                  "focus_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "default": 5000 },
+                  "allow_same_pid": { "type": "boolean", "default": true },
+                  "ensure_fresh_after_focus": { "type": "boolean", "default": false },
+                  "handoff_grace_ms": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 100 },
+                  "handoff_release_keys": { "type": "array", "items": { "type": "string" } },
+                  "skip_snapshot": { "type": "boolean", "default": true },
+                  "slices": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 600,
+                    "items": { "type": "object" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Completed TimesliceBatchResult JSON" },
+          "400": { "description": "RFC 7807 ProblemDetails (invalid-slice-bounds, reserved-chord, unsupported-with-mode, conflicting-pointer-fields, invalid-key-token)" },
+          "404": { "description": "Target application/PID not found" },
+          "408": { "description": "ActionLock acquisition timeout (35000ms)" },
+          "409": { "description": "Runtime interruption TimesliceBatchResult (focus_lost, focus_timeout, target_closed, emergency_stopped, cancelled)" }
+        }
+      }
+    },
     "/ws/control": {
       "get": {
         "summary": "Real-Time Full-Duplex WebSocket Control & Binary Frame Stream (TKRF)",
-        "description": "RFC 6455 full-duplex WebSocket endpoint supporting JSON control commands (ping, click, move_mouse, press_key, type_text, drag, scroll, follow_trajectory, batch_actions, release_inputs, probe_screen, wait_for, manage_shared_frame, subscribe_frames, unsubscribe_frames), atomic single-agent takeover (Close 4001), CSWSH Origin protection, and 32-byte TKRF (<IBBHIHHQii) binary frame streaming.",
+        "description": "RFC 6455 full-duplex WebSocket endpoint supporting JSON control commands (ping, click, move_mouse, press_key, type_text, drag, scroll, follow_trajectory, execute_timeslices, batch_actions, release_inputs, probe_screen, wait_for, manage_shared_frame, subscribe_frames, unsubscribe_frames), Ctrl+F12 emergency_stopped broadcast events, atomic single-agent takeover (Close 4001), CSWSH Origin protection, and 32-byte TKRF (<IBBHIHHQii) binary frame streaming.",
         "responses": {
           "101": { "description": "Switching Protocols to full-duplex WebSocket" },
           "400": { "description": "Query token forbidden or missing WebSocket upgrade header" },
@@ -287,7 +426,8 @@ public static class SwaggerDocHelper
                     "type": "array",
                     "maxItems": 32,
                     "items": { "type": "object" }
-                  }
+                  },
+                  "ensure_fresh_after_focus": { "type": "boolean", "default": false }
                 }
               }
             }
@@ -400,7 +540,7 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app", "element_index", "action"],
+                "required": ["element_index", "action"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -427,7 +567,7 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app", "direction"],
+                "required": ["direction"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -460,7 +600,7 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app", "from_x", "from_y", "to_x", "to_y"],
+                "required": ["from_x", "from_y", "to_x", "to_y"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -492,7 +632,7 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app", "text"],
+                "required": ["text"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -519,7 +659,7 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app", "key"],
+                "required": ["key"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -596,7 +736,7 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app", "element_index", "value"],
+                "required": ["element_index", "value"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -623,7 +763,6 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -654,7 +793,7 @@ public static class SwaggerDocHelper
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["app", "element_index", "text"],
+                "required": ["element_index", "text"],
                 "properties": {
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
@@ -710,6 +849,38 @@ public static class SwaggerDocHelper
         }
       }
     },
+    "/api/windows/manage": {
+      "post": {
+        "summary": "Manage Application Window by JSON Body PID or App Name",
+        "description": "Concatenation-free JSON body alias performing focus, minimize, maximize, restore, move, or resize on target window using {\"pid\": 12345} (from GET /api/apps items[i].pid) or {\"app\": \"...\"}.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                  "pid": { "type": "integer", "minimum": 1 },
+                  "app": { "type": "string" },
+                  "action": { "type": "string", "enum": ["focus", "minimize", "maximize", "restore", "move", "resize"] },
+                  "x": { "type": "number" },
+                  "y": { "type": "number" },
+                  "width": { "type": "number" },
+                  "height": { "type": "number" },
+                  "ensure_fresh_after_focus": { "type": "boolean", "default": false }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Window bounds and state after manipulation" },
+          "400": { "description": "Missing/invalid target PID or window action arguments" },
+          "404": { "description": "Application not found" }
+        }
+      }
+    },
     "/api/windows/{app}/manage": {
       "post": {
         "summary": "Manage Application Window",
@@ -730,7 +901,8 @@ public static class SwaggerDocHelper
                   "x": { "type": "number" },
                   "y": { "type": "number" },
                   "width": { "type": "number" },
-                  "height": { "type": "number" }
+                  "height": { "type": "number" },
+                  "ensure_fresh_after_focus": { "type": "boolean", "default": false }
                 }
               }
             }
@@ -763,7 +935,8 @@ public static class SwaggerDocHelper
           { "name": "width", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "height", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
-          { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } }
+          { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } },
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } }
         ],
         "responses": {
           "200": { "description": "Screen snapshot JSON or raw image/png or image/jpeg binary stream" },

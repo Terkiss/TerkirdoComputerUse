@@ -60,6 +60,14 @@ public sealed class WebSocketControlHub
     private readonly SemaphoreSlim _wsSessionGate = new(1, 1);
     private WsControlSession? _activeWsSession;
 
+    private static long _totalWsFramesPublishedForTest;
+    private static long _totalWsGdiEncodesForTest;
+    private static long _totalWsStaticShortCircuitSkipsForTest;
+
+    internal static long TotalWsFramesPublishedForTest => Volatile.Read(ref _totalWsFramesPublishedForTest);
+    internal static long TotalWsGdiEncodesForTest => Volatile.Read(ref _totalWsGdiEncodesForTest);
+    internal static long TotalWsStaticShortCircuitSkipsForTest => Volatile.Read(ref _totalWsStaticShortCircuitSkipsForTest);
+
     public WebSocketControlHub(AutomationService automationService, ToolHandlers toolHandlers, bool allowRemote)
     {
         _automationService = automationService;
@@ -228,7 +236,7 @@ public sealed class WebSocketControlHub
             currentSession.EnqueueJson(new
             {
                 @event = "session_ready",
-                version = "2.0.0",
+                version = "2.1.0",
                 sessionId = currentSession.SessionId
             });
         }
@@ -291,12 +299,16 @@ public sealed class WebSocketControlHub
         private Task? _inputWorkerTask;
 
         private readonly object _streamSync = new();
+        private readonly object _framePublishGate = new();
         private CancellationTokenSource? _streamCts;
         private Task? _streamTask;
+        private long _frameStreamEpoch;
+        private long _publishedFrameEpoch;
         private uint _frameSeq;
 
         private readonly object _waitSync = new();
         private CancellationTokenSource? _activeWaitCts;
+        private Guid _panicBroadcasterId;
 
         private int _superseded;
         private int _disposed;
@@ -316,13 +328,36 @@ public sealed class WebSocketControlHub
 
         public void StartBackgroundLoops()
         {
+            _panicBroadcasterId = PanicBrake.RegisterBroadcaster(OnPanicBrakeBroadcast);
             _writerTask = Task.Run(OutboundWriterLoopAsync);
             _inputWorkerTask = Task.Run(InputWorkerLoopAsync);
+        }
+
+        private void OnPanicBrakeBroadcast(PanicEmergencyEvent evt)
+        {
+            if (Volatile.Read(ref _superseded) != 0 || Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            EnqueueJson(new
+            {
+                @event = evt.Event,
+                chord = evt.Chord,
+                ts_ms = evt.TsMs,
+                released = evt.Released,
+                aborted_op = evt.AbortedOp
+            });
         }
 
         public void CancelWork()
         {
             Interlocked.Exchange(ref _superseded, 1);
+            if (_panicBroadcasterId != Guid.Empty)
+            {
+                PanicBrake.UnregisterBroadcaster(_panicBroadcasterId);
+                _panicBroadcasterId = Guid.Empty;
+            }
             try { _workCts.Cancel(); } catch { }
             CancelActiveWait();
             StopFrameStream();
@@ -562,6 +597,10 @@ public sealed class WebSocketControlHub
                 }
 
                 string normOp = op.Trim().ToLowerInvariant();
+                if (normOp is "timeslices" or "execute-timeslices")
+                {
+                    normOp = "execute_timeslices";
+                }
                 switch (normOp)
                 {
                     case "ping":
@@ -700,8 +739,8 @@ public sealed class WebSocketControlHub
                         }
 
                         var res = await ActionLock.ExecuteAsync(
-                            () => _handlers.ExecuteActionLocked(cmd.Op, cmd.Args),
-                            timeoutMs: 15_000,
+                            () => _handlers.ExecuteActionLocked(cmd.Op, cmd.Args, _workCts.Token),
+                            timeoutMs: 35_000,
                             cancellationToken: _workCts.Token).ConfigureAwait(false);
 
                         SendToolCallAck(cmd.Id, cmd.Op, res);
@@ -727,7 +766,58 @@ public sealed class WebSocketControlHub
             string? text = res.Content.FirstOrDefault()?.Text;
             if (res.IsError)
             {
+                if (res.TimesliceResult != null)
+                {
+                    EnqueueJson(new
+                    {
+                        id = reqId,
+                        ok = false,
+                        op,
+                        result = res.TimesliceResult,
+                        error = res.TimesliceResult.Error ?? res.TimesliceResult.Status
+                    });
+                    return;
+                }
+
+                if (res.Problem != null)
+                {
+                    EnqueueJson(new
+                    {
+                        id = reqId,
+                        ok = false,
+                        op,
+                        problem = res.Problem,
+                        error = res.Problem.Detail ?? res.Problem.Title
+                    });
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(text) && text.StartsWith('{'))
+                {
+                    try
+                    {
+                        var errJson = JsonSerializer.Deserialize<JsonElement>(text);
+                        if (errJson.ValueKind == JsonValueKind.Object && errJson.TryGetProperty("status", out var stProp))
+                        {
+                            string errMsg = errJson.TryGetProperty("error", out var errProp) && errProp.ValueKind == JsonValueKind.String
+                                ? errProp.GetString()!
+                                : (stProp.ValueKind == JsonValueKind.String ? stProp.GetString()! : "Action failed");
+                            EnqueueJson(new { id = reqId, ok = false, op, result = errJson, error = errMsg });
+                            return;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 EnqueueJson(new { id = reqId, ok = false, op, error = text ?? "Action failed" });
+                return;
+            }
+
+            if (res.TimesliceResult != null)
+            {
+                EnqueueJson(new { id = reqId, ok = true, op, result = res.TimesliceResult });
                 return;
             }
 
@@ -802,12 +892,17 @@ public sealed class WebSocketControlHub
             double? regW = TryReadDouble(args, "region_width") ?? TryReadDouble(args, "regionWidth");
             double? regH = TryReadDouble(args, "region_height") ?? TryReadDouble(args, "regionHeight");
 
+            IntPtr initialHwnd = IntPtr.Zero;
+            int initialPid = pid ?? 0;
             try
             {
                 _ = ScreenCapture.ValidateOptionalRegion(regX, regY, regW, regH, "region_");
                 if (!string.IsNullOrWhiteSpace(app) || pid.HasValue)
                 {
-                    _ = _automation.ResolveApp(app, pid);
+                    var resolvedProc = _automation.ResolveApp(app, pid);
+                    initialPid = resolvedProc.Id;
+                    initialHwnd = WindowManager.GetTargetHwnd(resolvedProc);
+                    if (initialHwnd == IntPtr.Zero) initialHwnd = resolvedProc.MainWindowHandle;
                 }
             }
             catch (Exception ex)
@@ -817,6 +912,21 @@ public sealed class WebSocketControlHub
             }
 
             StopFrameStream();
+
+            long streamEpoch;
+            CancellationToken linkedToken;
+            lock (_streamSync)
+            {
+                lock (_framePublishGate)
+                {
+                    streamEpoch = Interlocked.Increment(ref _frameStreamEpoch);
+                    _publishedFrameEpoch = 0;
+                    _frameBox.TryTake()?.Dispose();
+                }
+
+                _streamCts = CancellationTokenSource.CreateLinkedTokenSource(_workCts.Token);
+                linkedToken = _streamCts.Token;
+            }
 
             EnqueueJson(new
             {
@@ -835,21 +945,25 @@ public sealed class WebSocketControlHub
 
             lock (_streamSync)
             {
-                _streamCts = CancellationTokenSource.CreateLinkedTokenSource(_workCts.Token);
-                var linkedToken = _streamCts.Token;
-                _streamTask = Task.Run(() => FrameProducerLoopAsync(
-                    app,
-                    pid,
-                    display,
-                    normFmt,
-                    maxFps,
-                    clientOnly,
-                    onlyOnChange,
-                    regX,
-                    regY,
-                    regW,
-                    regH,
-                    linkedToken));
+                if (!linkedToken.IsCancellationRequested && Volatile.Read(ref _frameStreamEpoch) == streamEpoch)
+                {
+                    _streamTask = Task.Run(() => FrameProducerLoopAsync(
+                        app,
+                        pid,
+                        initialHwnd,
+                        initialPid,
+                        display,
+                        normFmt,
+                        maxFps,
+                        clientOnly,
+                        onlyOnChange,
+                        regX,
+                        regY,
+                        regW,
+                        regH,
+                        streamEpoch,
+                        linkedToken));
+                }
             }
         }
 
@@ -863,20 +977,56 @@ public sealed class WebSocketControlHub
                 prevTask = _streamTask;
                 _streamCts = null;
                 _streamTask = null;
+                lock (_framePublishGate)
+                {
+                    Interlocked.Increment(ref _frameStreamEpoch);
+                    _publishedFrameEpoch = 0;
+                    _frameBox.TryTake()?.Dispose();
+                }
             }
 
             try { cts?.Cancel(); } catch { }
             try { prevTask?.Wait(250); } catch { }
-            _frameBox.TryTake()?.Dispose();
+            lock (_framePublishGate)
+            {
+                _frameBox.TryTake()?.Dispose();
+            }
             if (prevTask == null || prevTask.IsCompleted)
             {
                 try { cts?.Dispose(); } catch { }
             }
         }
 
+        private bool TryPublishStreamFrame(PooledFrame candidate, long streamEpoch, CancellationToken token)
+        {
+            if (token.IsCancellationRequested || Volatile.Read(ref _frameStreamEpoch) != streamEpoch)
+            {
+                candidate.Dispose();
+                return false;
+            }
+
+            lock (_framePublishGate)
+            {
+                if (token.IsCancellationRequested || _frameStreamEpoch != streamEpoch)
+                {
+                    candidate.Dispose();
+                    return false;
+                }
+
+                _frameBox.Publish(candidate);
+                _publishedFrameEpoch = streamEpoch;
+            }
+
+            Interlocked.Increment(ref _totalWsFramesPublishedForTest);
+            SignalOutbound();
+            return true;
+        }
+
         private async Task FrameProducerLoopAsync(
             string? app,
             int? pid,
+            IntPtr initialHwnd,
+            int initialPid,
             string? display,
             string normFormat,
             int maxFps,
@@ -886,6 +1036,7 @@ public sealed class WebSocketControlHub
             double? regionY,
             double? regionWidth,
             double? regionHeight,
+            long streamEpoch,
             CancellationToken token)
         {
             double intervalMs = 1000.0 / maxFps;
@@ -896,6 +1047,9 @@ public sealed class WebSocketControlHub
             int lastW = 0;
             int lastH = 0;
             bool hasPrev = false;
+            StaticFrameKey lastStaticKey = default;
+            IntPtr cachedHwnd = initialHwnd;
+            int cachedPid = initialPid;
 
             byte fmtCode = normFormat switch
             {
@@ -911,13 +1065,15 @@ public sealed class WebSocketControlHub
 
             try
             {
-                while (!token.IsCancellationRequested)
+                while (!token.IsCancellationRequested && Volatile.Read(ref _frameStreamEpoch) == streamEpoch)
                 {
                     try
                     {
                         ProduceSingleFrame(
                             app,
                             pid,
+                            ref cachedHwnd,
+                            ref cachedPid,
                             display,
                             normFormat,
                             fmtCode,
@@ -928,10 +1084,13 @@ public sealed class WebSocketControlHub
                             regionY,
                             regionWidth,
                             regionHeight,
+                            streamEpoch,
+                            token,
                             ref lastHash,
                             ref lastW,
                             ref lastH,
-                            ref hasPrev);
+                            ref hasPrev,
+                            ref lastStaticKey);
                     }
                     catch
                     {
@@ -964,6 +1123,8 @@ public sealed class WebSocketControlHub
         private void ProduceSingleFrame(
             string? app,
             int? pid,
+            ref IntPtr cachedHwnd,
+            ref int cachedPid,
             string? display,
             string normFormat,
             byte fmtCode,
@@ -974,22 +1135,229 @@ public sealed class WebSocketControlHub
             double? regionY,
             double? regionWidth,
             double? regionHeight,
+            long streamEpoch,
+            CancellationToken token,
             ref ulong lastHash,
             ref int lastW,
             ref int lastH,
-            ref bool hasPrev)
+            ref bool hasPrev,
+            ref StaticFrameKey lastStaticKey)
         {
-            Bitmap? rawBmp = null;
+            if (token.IsCancellationRequested || Volatile.Read(ref _frameStreamEpoch) != streamEpoch)
+            {
+                return;
+            }
+
             int originX = (int)Math.Round(regionX ?? 0.0);
             int originY = (int)Math.Round(regionY ?? 0.0);
             bool hasTargetApp = !string.IsNullOrWhiteSpace(app) || pid.HasValue;
+            string coordSpace = hasTargetApp ? (clientOnly ? "client" : "window") : "screen";
+            string targetDisp = string.IsNullOrWhiteSpace(display) ? "1" : display!;
+
+            Process? proc = null;
+            IntPtr hwnd = IntPtr.Zero;
+            DxgiFrameLease lease = default;
+            int screenX = 0;
+            int screenY = 0;
 
             if (hasTargetApp)
             {
-                var proc = _automation.ResolveApp(app, pid);
-                IntPtr hwnd = WindowManager.GetTargetHwnd(proc);
-                if (hwnd == IntPtr.Zero) hwnd = proc.MainWindowHandle;
-                var winBounds = _automation.GetWindowBounds(proc, null, hwnd);
+                if (cachedHwnd != IntPtr.Zero &&
+                    NativeMethods.IsWindow(cachedHwnd) &&
+                    NativeMethods.GetWindowThreadProcessId(cachedHwnd, out uint ownerPid) != 0 &&
+                    (cachedPid <= 0 || ownerPid == (uint)cachedPid))
+                {
+                    hwnd = cachedHwnd;
+                }
+                else
+                {
+                    proc = _automation.ResolveApp(app, pid);
+                    cachedPid = proc.Id;
+                    hwnd = WindowManager.GetTargetHwnd(proc);
+                    if (hwnd == IntPtr.Zero) hwnd = proc.MainWindowHandle;
+                    cachedHwnd = hwnd;
+                }
+
+                _ = ScreenCapture.TryAcquireWindowRegionLease(
+                    hwnd,
+                    clientOnly,
+                    regionX,
+                    regionY,
+                    regionWidth,
+                    regionHeight,
+                    fastNonBlocking: true,
+                    out lease,
+                    out screenX,
+                    out screenY);
+            }
+            else
+            {
+                _ = ScreenCapture.TryAcquireScreenRegionLease(
+                    targetDisp,
+                    regionX,
+                    regionY,
+                    regionWidth,
+                    regionHeight,
+                    fastNonBlocking: true,
+                    out lease,
+                    out screenX,
+                    out screenY);
+            }
+
+            if (lease.IsValid)
+            {
+                using (lease)
+                {
+                    int w = lease.RoiWidth;
+                    int h = lease.RoiHeight;
+                    if (w <= 0 || h <= 0 || w > ushort.MaxValue || h > ushort.MaxValue)
+                    {
+                        return;
+                    }
+
+                    var currentKey = new StaticFrameKey(
+                        lease.MonitorKey,
+                        lease.FrameGeneration,
+                        screenX,
+                        screenY,
+                        w,
+                        h,
+                        coordSpace);
+
+                    if (onlyOnChange && hasPrev && currentKey.FrameGeneration != 0 && currentKey == lastStaticKey)
+                    {
+                        Interlocked.Increment(ref _totalWsStaticShortCircuitSkipsForTest);
+                        return;
+                    }
+
+                    if (fmtCode == FormatBgra32)
+                    {
+                        ulong hash = ScreenProbe.ComputeFnv1aHashBgra32Ptr(lease.RoiPtr, w, h, lease.Stride);
+                        GC.KeepAlive(lease.Buffer);
+
+                        if (onlyOnChange && hasPrev && hash == lastHash && w == lastW && h == lastH)
+                        {
+                            lastStaticKey = currentKey;
+                            return;
+                        }
+
+                        ulong qpcUs = (ulong)((double)Stopwatch.GetTimestamp() * 1_000_000.0 / Stopwatch.Frequency);
+                        int payloadBytes = w * h * 4;
+                        int totalPacketBytes = TkrfHeaderBytes + payloadBytes;
+                        byte[] rented = FramePool.Rent(totalPacketBytes);
+
+                        ScreenCapture.CopyPinnedBgra32(in lease, rented.AsSpan(TkrfHeaderBytes, payloadBytes));
+
+                        uint seq = Interlocked.Increment(ref _frameSeq);
+                        WriteTkrfHeader(
+                            rented.AsSpan(0, TkrfHeaderBytes),
+                            fmtCode,
+                            flags,
+                            seq,
+                            (ushort)w,
+                            (ushort)h,
+                            qpcUs,
+                            originX,
+                            originY);
+
+                        if (!TryPublishStreamFrame(
+                                new PooledFrame(rented, totalPacketBytes, seq, w, h, fmtCode, flags, qpcUs, originX, originY, hash),
+                                streamEpoch,
+                                token))
+                        {
+                            return;
+                        }
+
+                        lastHash = hash;
+                        lastW = w;
+                        lastH = h;
+                        lastStaticKey = currentKey;
+                        hasPrev = true;
+                        return;
+                    }
+                    else
+                    {
+                        ulong contentHash = ScreenProbe.ComputeFnv1aHashBgra32Ptr(lease.RoiPtr, w, h, lease.Stride);
+                        GC.KeepAlive(lease.Buffer);
+
+                        if (onlyOnChange && hasPrev && contentHash == lastHash && w == lastW && h == lastH)
+                        {
+                            lastStaticKey = currentKey;
+                            return;
+                        }
+
+                        if (token.IsCancellationRequested || Volatile.Read(ref _frameStreamEpoch) != streamEpoch)
+                        {
+                            return;
+                        }
+
+                        ulong qpcUs = (ulong)((double)Stopwatch.GetTimestamp() * 1_000_000.0 / Stopwatch.Frequency);
+                        var imgCfg = ScreenCapture.ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), normFormat, null);
+                        byte[] encoded = ScreenCapture.EncodePinnedBgraToBytes(in lease, imgCfg, out int finalW, out int finalH, out _);
+                        Interlocked.Increment(ref _totalWsGdiEncodesForTest);
+
+                        int packetLen = TkrfHeaderBytes + encoded.Length;
+                        byte[] packetBuf = FramePool.Rent(packetLen);
+                        uint encSeq = Interlocked.Increment(ref _frameSeq);
+                        WriteTkrfHeader(
+                            packetBuf.AsSpan(0, TkrfHeaderBytes),
+                            fmtCode,
+                            flags,
+                            encSeq,
+                            (ushort)finalW,
+                            (ushort)finalH,
+                            qpcUs,
+                            originX,
+                            originY);
+                        Buffer.BlockCopy(encoded, 0, packetBuf, TkrfHeaderBytes, encoded.Length);
+
+                        if (!TryPublishStreamFrame(
+                                new PooledFrame(packetBuf, packetLen, encSeq, finalW, finalH, fmtCode, flags, qpcUs, originX, originY, contentHash),
+                                streamEpoch,
+                                token))
+                        {
+                            return;
+                        }
+
+                        lastHash = contentHash;
+                        lastW = w;
+                        lastH = h;
+                        lastStaticKey = currentKey;
+                        hasPrev = true;
+                        return;
+                    }
+                }
+            }
+
+            if (token.IsCancellationRequested || Volatile.Read(ref _frameStreamEpoch) != streamEpoch)
+            {
+                return;
+            }
+
+            // Fallback GDI / PrintWindow path: reset lastStaticKey so non-DXGI captures never skip via generation
+            lastStaticKey = default;
+            Bitmap? rawBmp = null;
+
+            if (hasTargetApp)
+            {
+                Frame? winBounds = null;
+                if (!clientOnly)
+                {
+                    if (hwnd != IntPtr.Zero && NativeMethods.IsCapturableWindow(hwnd, out var fastBounds) && fastBounds != null)
+                    {
+                        winBounds = fastBounds;
+                    }
+                    else if (hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(hwnd, out var wr) && wr.Right > wr.Left && wr.Bottom > wr.Top)
+                    {
+                        winBounds = new Frame(wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top);
+                    }
+                    else
+                    {
+                        proc ??= _automation.ResolveApp(app, pid);
+                        winBounds = _automation.GetWindowBounds(proc, null, hwnd);
+                    }
+                }
+
                 rawBmp = ScreenCapture.CaptureWindowRawBitmap(
                     winBounds,
                     hwnd,
@@ -1003,7 +1371,7 @@ public sealed class WebSocketControlHub
             else
             {
                 rawBmp = ScreenCapture.CaptureScreenRegionBitmap(
-                    string.IsNullOrWhiteSpace(display) ? "1" : display!,
+                    targetDisp,
                     regionX,
                     regionY,
                     regionWidth,
@@ -1018,6 +1386,10 @@ public sealed class WebSocketControlHub
 
             using (rawBmp)
             {
+                if (token.IsCancellationRequested || Volatile.Read(ref _frameStreamEpoch) != streamEpoch)
+                {
+                    return;
+                }
                 ulong qpcUs = (ulong)((double)Stopwatch.GetTimestamp() * 1_000_000.0 / Stopwatch.Frequency);
                 int w = rawBmp.Width;
                 int h = rawBmp.Height;
@@ -1028,6 +1400,15 @@ public sealed class WebSocketControlHub
 
                 if (fmtCode == FormatBgra32)
                 {
+                    if (onlyOnChange && hasPrev && w == lastW && h == lastH)
+                    {
+                        ulong checkHash = ScreenCapture.ComputeBitmapFnv1aHash(rawBmp);
+                        if (checkHash == lastHash)
+                        {
+                            return;
+                        }
+                    }
+
                     int payloadBytes = w * h * 4;
                     int totalPacketBytes = TkrfHeaderBytes + payloadBytes;
                     byte[] rented = FramePool.Rent(totalPacketBytes);
@@ -1045,11 +1426,6 @@ public sealed class WebSocketControlHub
                         return;
                     }
 
-                    lastHash = hash;
-                    lastW = w;
-                    lastH = h;
-                    hasPrev = true;
-
                     uint seq = Interlocked.Increment(ref _frameSeq);
                     WriteTkrfHeader(
                         rented.AsSpan(0, TkrfHeaderBytes),
@@ -1062,59 +1438,65 @@ public sealed class WebSocketControlHub
                         originX,
                         originY);
 
-                    _frameBox.Publish(new PooledFrame(rented, totalPacketBytes, seq, w, h, fmtCode, flags, qpcUs, originX, originY, hash));
-                    SignalOutbound();
+                    if (!TryPublishStreamFrame(
+                            new PooledFrame(rented, totalPacketBytes, seq, w, h, fmtCode, flags, qpcUs, originX, originY, hash),
+                            streamEpoch,
+                            token))
+                    {
+                        return;
+                    }
+
+                    lastHash = hash;
+                    lastW = w;
+                    lastH = h;
+                    hasPrev = true;
                     return;
                 }
 
-                // JPEG or PNG encoded binary frame
-                int rawBgraBytes = w * h * 4;
-                byte[] scratch = FramePool.Rent(rawBgraBytes);
-                ulong contentHash;
-                try
-                {
-                    (contentHash, _) = ScreenCapture.CopyBitmapBgra32AndHash(
-                        rawBmp,
-                        scratch.AsSpan(0, rawBgraBytes),
-                        out _,
-                        out _,
-                        out _);
-                }
-                finally
-                {
-                    FramePool.Return(scratch);
-                }
+                // JPEG or PNG encoded binary frame (zero scratch-buffer allocation)
+                ulong contentHashFallback = ScreenCapture.ComputeBitmapFnv1aHash(rawBmp);
 
-                if (onlyOnChange && hasPrev && contentHash == lastHash && w == lastW && h == lastH)
+                if (onlyOnChange && hasPrev && contentHashFallback == lastHash && w == lastW && h == lastH)
                 {
                     return;
                 }
 
-                var imgCfg = ScreenCapture.ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), normFormat, null);
-                byte[] encoded = ScreenCapture.EncodeBitmapToBytes(rawBmp, imgCfg, out int finalW, out int finalH, out _);
+                if (token.IsCancellationRequested || Volatile.Read(ref _frameStreamEpoch) != streamEpoch)
+                {
+                    return;
+                }
 
-                lastHash = contentHash;
-                lastW = w;
-                lastH = h;
-                hasPrev = true;
+                var imgCfgFallback = ScreenCapture.ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), normFormat, null);
+                byte[] encodedFallback = ScreenCapture.EncodeBitmapToBytes(rawBmp, imgCfgFallback, out int finalWFallback, out int finalHFallback, out _);
+                Interlocked.Increment(ref _totalWsGdiEncodesForTest);
 
-                int packetLen = TkrfHeaderBytes + encoded.Length;
-                byte[] packetBuf = FramePool.Rent(packetLen);
-                uint encSeq = Interlocked.Increment(ref _frameSeq);
+                int packetLenFallback = TkrfHeaderBytes + encodedFallback.Length;
+                byte[] packetBufFallback = FramePool.Rent(packetLenFallback);
+                uint encSeqFallback = Interlocked.Increment(ref _frameSeq);
                 WriteTkrfHeader(
-                    packetBuf.AsSpan(0, TkrfHeaderBytes),
+                    packetBufFallback.AsSpan(0, TkrfHeaderBytes),
                     fmtCode,
                     flags,
-                    encSeq,
-                    (ushort)finalW,
-                    (ushort)finalH,
+                    encSeqFallback,
+                    (ushort)finalWFallback,
+                    (ushort)finalHFallback,
                     qpcUs,
                     originX,
                     originY);
-                Buffer.BlockCopy(encoded, 0, packetBuf, TkrfHeaderBytes, encoded.Length);
+                Buffer.BlockCopy(encodedFallback, 0, packetBufFallback, TkrfHeaderBytes, encodedFallback.Length);
 
-                _frameBox.Publish(new PooledFrame(packetBuf, packetLen, encSeq, finalW, finalH, fmtCode, flags, qpcUs, originX, originY, contentHash));
-                SignalOutbound();
+                if (!TryPublishStreamFrame(
+                        new PooledFrame(packetBufFallback, packetLenFallback, encSeqFallback, finalWFallback, finalHFallback, fmtCode, flags, qpcUs, originX, originY, contentHashFallback),
+                        streamEpoch,
+                        token))
+                {
+                    return;
+                }
+
+                lastHash = contentHashFallback;
+                lastW = w;
+                lastH = h;
+                hasPrev = true;
             }
         }
 
@@ -1152,25 +1534,52 @@ public sealed class WebSocketControlHub
                     // 2. Send latest conflated binary video frame (at most 1 per cycle so control ACKs never starve)
                     if (!_workCts.IsCancellationRequested)
                     {
-                        using PooledFrame? frame = _frameBox.TryTake();
-                        if (frame?.Buffer != null)
+                        PooledFrame? frame = null;
+                        long frameEpoch = 0;
+                        lock (_framePublishGate)
                         {
-                            sentAny = true;
-                            await _sendLock.WaitAsync(_transportAbortCts.Token).ConfigureAwait(false);
-                            try
+                            long curEpoch = _frameStreamEpoch;
+                            var taken = _frameBox.TryTake();
+                            if (taken != null)
                             {
-                                if (!_workCts.IsCancellationRequested && _socket.State == WebSocketState.Open)
+                                if (curEpoch != 0 && _publishedFrameEpoch == curEpoch)
                                 {
-                                    await _socket.SendAsync(
-                                        new ArraySegment<byte>(frame.Buffer, 0, frame.Length),
-                                        WebSocketMessageType.Binary,
-                                        endOfMessage: true,
-                                        _transportAbortCts.Token).ConfigureAwait(false);
+                                    frame = taken;
+                                    frameEpoch = curEpoch;
+                                }
+                                else
+                                {
+                                    taken.Dispose();
                                 }
                             }
-                            finally
+                        }
+
+                        if (frame != null)
+                        {
+                            using (frame)
                             {
-                                _sendLock.Release();
+                                if (frame.Buffer != null && Volatile.Read(ref _frameStreamEpoch) == frameEpoch)
+                                {
+                                    sentAny = true;
+                                    await _sendLock.WaitAsync(_transportAbortCts.Token).ConfigureAwait(false);
+                                    try
+                                    {
+                                        if (!_workCts.IsCancellationRequested &&
+                                            _socket.State == WebSocketState.Open &&
+                                            Volatile.Read(ref _frameStreamEpoch) == frameEpoch)
+                                        {
+                                            await _socket.SendAsync(
+                                                new ArraySegment<byte>(frame.Buffer, 0, frame.Length),
+                                                WebSocketMessageType.Binary,
+                                                endOfMessage: true,
+                                                _transportAbortCts.Token).ConfigureAwait(false);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        _sendLock.Release();
+                                    }
+                                }
                             }
                         }
                     }

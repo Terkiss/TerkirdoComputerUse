@@ -76,7 +76,7 @@ public static class RestServer
 
         string hostDisplay = allowRemote ? "0.0.0.0 (Remote Access Allowed)" : "127.0.0.1 (Loopback Only)";
         Console.WriteLine("==================================================================");
-        Console.WriteLine("🚀 TerkirdoComputer v2.0.0 Pure Real-Time I/O Daemon Started");
+        Console.WriteLine("🚀 TerkirdoComputer v2.1.0 Pure Real-Time I/O Daemon Started");
         Console.WriteLine($"  - Bind Mode:      {hostDisplay}");
         Console.WriteLine($"  - Local CUA URL:  http://127.0.0.1:{port}");
         Console.WriteLine($"  - Full-Duplex WS: ws://127.0.0.1:{port}/ws/control");

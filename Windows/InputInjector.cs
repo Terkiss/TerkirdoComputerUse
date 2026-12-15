@@ -11,7 +11,7 @@ namespace TerkirdoComputer.Windows;
 
 public static class InputInjector
 {
-    private static bool TestEnvFlagEnabled(string name)
+    internal static bool TestEnvFlagEnabled(string name)
     {
         var value = Environment.GetEnvironmentVariable(name);
         if (string.IsNullOrWhiteSpace(value)) return false;
@@ -127,7 +127,7 @@ public static class InputInjector
         return false;
     }
 
-    private static (IntPtr TargetHwnd, IntPtr ClientLParam) ResolveBackgroundPointTarget(IntPtr hwnd, int screenX, int screenY)
+    internal static (IntPtr TargetHwnd, IntPtr ClientLParam) ResolveBackgroundPointTarget(IntPtr hwnd, int screenX, int screenY)
     {
         var resolved = NativeMethods.ResolveClickTarget(hwnd, screenX, screenY);
         if (resolved.Ok)
@@ -143,7 +143,7 @@ public static class InputInjector
         return (hwnd, NativeMethods.ConvertToLParam(point.X, point.Y));
     }
 
-    private static (uint DownMsg, uint UpMsg, IntPtr DownWParam) GetBackgroundButtonMessages(string button)
+    internal static (uint DownMsg, uint UpMsg, IntPtr DownWParam) GetBackgroundButtonMessages(string button)
     {
         if (string.Equals(button, "right", StringComparison.OrdinalIgnoreCase))
         {
@@ -158,7 +158,7 @@ public static class InputInjector
         return (NativeMethods.WM_LBUTTONDOWN, NativeMethods.WM_LBUTTONUP, new IntPtr(0x0001));
     }
 
-    private static (uint DownFlag, uint UpFlag) GetHardwareButtonFlags(string button)
+    internal static (uint DownFlag, uint UpFlag) GetHardwareButtonFlags(string button)
     {
         if (string.Equals(button, "right", StringComparison.OrdinalIgnoreCase))
         {
@@ -184,6 +184,7 @@ public static class InputInjector
     {
         string normButton = ActiveInputTracker.NormalizeButtonName(button);
         string normState = NormalizeButtonState(buttonState);
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         var (downMsg, upMsg, downWParam) = GetBackgroundButtonMessages(normButton);
 
@@ -257,7 +258,7 @@ public static class InputInjector
         }
     }
 
-    private static void FocusWindowIfNeeded(IntPtr hwnd, double settleMs = 8.0)
+    internal static void FocusWindowIfNeeded(IntPtr hwnd, double settleMs = 8.0)
     {
         if (hwnd == IntPtr.Zero)
         {
@@ -277,6 +278,8 @@ public static class InputInjector
         {
             return;
         }
+
+        WindowManager.RecordPreFocusTransitionBaseline(hwnd);
 
         try
         {
@@ -344,7 +347,7 @@ public static class InputInjector
         }
     }
 
-    private static void RestoreWindowIfNeeded(IntPtr savedFg, IntPtr targetHwnd)
+    internal static void RestoreWindowIfNeeded(IntPtr savedFg, IntPtr targetHwnd)
     {
         if (savedFg != IntPtr.Zero && savedFg != targetHwnd && NativeMethods.IsWindow(savedFg))
         {
@@ -400,6 +403,7 @@ public static class InputInjector
     {
         string normButton = ActiveInputTracker.NormalizeButtonName(button);
         string normState = NormalizeButtonState(buttonState);
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         var (downFlag, upFlag) = GetHardwareButtonFlags(normButton);
         int inputSize = Marshal.SizeOf<NativeMethods.INPUT>();
 
@@ -626,6 +630,8 @@ public static class InputInjector
             throw new ArgumentException("hold_ms must be between 0 and 60000.");
         }
 
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+
         if (method == "accessibility")
         {
             if (normState != "click")
@@ -808,6 +814,7 @@ public static class InputInjector
         }
 
         int inputSize = Marshal.SizeOf<NativeMethods.INPUT>();
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         if (hasRelative)
         {
@@ -873,7 +880,7 @@ public static class InputInjector
                                 }
                             }
                         };
-                        NativeMethods.SendInput(1, [relInput], inputSize);
+                        ActiveInputTracker.DispatchSendInput([relInput]);
                     }
 
                     if (stepDelayMs > 0 && stepDeltas.Length == 1)
@@ -1107,6 +1114,8 @@ public static class InputInjector
         {
             throw new ArgumentException($"follow_trajectory with method '{normMethod}' requires a target application ('app' or 'pid').");
         }
+
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         int count = waypoints.Count;
         var screenXs = new int[count];
@@ -1414,6 +1423,7 @@ public static class InputInjector
 
     public static void PerformSecondaryAction(AutomationElement element, string action, int elementIndex)
     {
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         string normalized = action.Trim().ToLowerInvariant();
         switch (normalized)
         {
@@ -1456,6 +1466,7 @@ public static class InputInjector
     public static bool InvokeScroll(AutomationElement? element, string direction, double pages)
     {
         if (element == null) return false;
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         try
         {
             var scroll = element.Patterns.Scroll.PatternOrDefault;
@@ -1499,6 +1510,7 @@ public static class InputInjector
 
     public static void SendScroll(IntPtr hwnd, int screenX, int screenY, string direction, double pages)
     {
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         // WM_MOUSEWHEEL and WM_MOUSEHWHEEL expect screen coordinates in lParam
         var lParam = NativeMethods.ConvertToLParam(screenX, screenY);
 
@@ -1530,6 +1542,7 @@ public static class InputInjector
 
     public static void SendHardwareScroll(IntPtr hwnd, int screenX, int screenY, string direction, double pages, bool stealth = false)
     {
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         bool hasSavedCursor = false;
         NativeMethods.POINT savedCursor = default;
         IntPtr savedFg = IntPtr.Zero;
@@ -1617,6 +1630,7 @@ public static class InputInjector
 
     public static void SendDrag(IntPtr hwnd, int fromX, int fromY, int toX, int toY, int durationMs = 80, HumanizeProfile humanize = HumanizeProfile.None)
     {
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         var start = new NativeMethods.POINT { X = fromX, Y = fromY };
         NativeMethods.ScreenToClient(hwnd, ref start);
         var end = new NativeMethods.POINT { X = toX, Y = toY };
@@ -1679,6 +1693,7 @@ public static class InputInjector
 
     public static void SendHardwareDrag(IntPtr hwnd, int fromX, int fromY, int toX, int toY, int durationMs = 80, bool stealth = false, HumanizeProfile humanize = HumanizeProfile.None)
     {
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         bool hasSavedCursor = false;
         NativeMethods.POINT savedCursor = default;
         IntPtr savedFg = IntPtr.Zero;
@@ -1828,7 +1843,7 @@ public static class InputInjector
         };
     }
 
-    private static NativeMethods.INPUT BuildScanCodeKeyInput(int vk, bool keyUp)
+    internal static NativeMethods.INPUT BuildScanCodeKeyInput(int vk, bool keyUp)
     {
         uint scan = GetScanCode(vk);
         uint flags = NativeMethods.KEYEVENTF_SCANCODE;
@@ -1999,6 +2014,8 @@ public static class InputInjector
             return;
         }
 
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+
         if (!forceForegroundStream)
         {
             bool wasAlreadyForeground = hwnd == IntPtr.Zero || NativeMethods.GetForegroundWindow() == hwnd;
@@ -2153,6 +2170,8 @@ public static class InputInjector
             return;
         }
 
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+
         if (!NativeMethods.IsWindow(hwnd))
         {
             throw new InvalidOperationException($"Target window handle 0x{hwnd.ToInt64():X} is no longer valid.");
@@ -2242,6 +2261,8 @@ public static class InputInjector
             return;
         }
 
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+
         WaitIfPhysicalMouseDown();
         IntPtr savedFg = NativeMethods.GetForegroundWindow();
 
@@ -2317,8 +2338,14 @@ public static class InputInjector
         string normalized = key.ToLowerInvariant().Trim();
         var map = new Dictionary<string, int>
         {
-            // Modifiers
+            // Modifiers (generic & side-specific)
             ["ctrl"] = 0x11, ["control"] = 0x11, ["shift"] = 0x10, ["alt"] = 0x12, ["menu"] = 0x12,
+            ["lshift"] = 0xA0, ["shiftleft"] = 0xA0, ["shift_left"] = 0xA0,
+            ["rshift"] = 0xA1, ["shiftright"] = 0xA1, ["shift_right"] = 0xA1,
+            ["lctrl"] = 0xA2, ["ctrlleft"] = 0xA2, ["ctrl_left"] = 0xA2, ["lcontrol"] = 0xA2,
+            ["rctrl"] = 0xA3, ["ctrlright"] = 0xA3, ["ctrl_right"] = 0xA3, ["rcontrol"] = 0xA3,
+            ["lalt"] = 0xA4, ["altleft"] = 0xA4, ["alt_left"] = 0xA4, ["lmenu"] = 0xA4,
+            ["ralt"] = 0xA5, ["altright"] = 0xA5, ["alt_right"] = 0xA5, ["rmenu"] = 0xA5,
             ["super"] = 0x5B, ["win"] = 0x5B, ["cmd"] = 0x5B, ["lwin"] = 0x5B, ["rwin"] = 0x5C, ["apps"] = 0x5D,
 
             // Control / Editing
@@ -2451,12 +2478,46 @@ public static class InputInjector
                 case "control":
                     modifiers.Add(0x11);
                     break;
+                case "lctrl":
+                case "ctrlleft":
+                case "ctrl_left":
+                case "lcontrol":
+                    modifiers.Add(0xA2);
+                    break;
+                case "rctrl":
+                case "ctrlright":
+                case "ctrl_right":
+                case "rcontrol":
+                    modifiers.Add(0xA3);
+                    break;
                 case "shift":
                     modifiers.Add(0x10);
+                    break;
+                case "lshift":
+                case "shiftleft":
+                case "shift_left":
+                    modifiers.Add(0xA0);
+                    break;
+                case "rshift":
+                case "shiftright":
+                case "shift_right":
+                    modifiers.Add(0xA1);
                     break;
                 case "alt":
                 case "menu":
                     modifiers.Add(0x12);
+                    break;
+                case "lalt":
+                case "altleft":
+                case "alt_left":
+                case "lmenu":
+                    modifiers.Add(0xA4);
+                    break;
+                case "ralt":
+                case "altright":
+                case "alt_right":
+                case "rmenu":
+                    modifiers.Add(0xA5);
                     break;
                 case "super":
                 case "win":
@@ -2466,6 +2527,9 @@ public static class InputInjector
                     break;
                 case "rwin":
                     modifiers.Add(0x5C);
+                    break;
+                default:
+                    modifiers.Add(GetVirtualKey(modName));
                     break;
             }
         }
@@ -2489,10 +2553,37 @@ public static class InputInjector
         };
     }
 
+    internal static void EnsureChordNotReservedPanic(List<int> modifiers, int mainVk, string normState)
+    {
+        if (normState == "up")
+        {
+            return;
+        }
+
+        if (modifiers.Count == 0)
+        {
+            ReadOnlySpan<int> single = [mainVk];
+            PanicBrake.EnsureNotReservedPanicChord(single);
+            return;
+        }
+
+        Span<int> candidateVks = modifiers.Count <= 15
+            ? stackalloc int[modifiers.Count + 1]
+            : new int[modifiers.Count + 1];
+        for (int i = 0; i < modifiers.Count; i++)
+        {
+            candidateVks[i] = modifiers[i];
+        }
+        candidateVks[modifiers.Count] = mainVk;
+        PanicBrake.EnsureNotReservedPanicChord(candidateVks);
+    }
+
     public static void SendKeyBackground(IntPtr hwnd, string key, string keyState = "tap", int? holdMs = null)
     {
         var (modifiers, mainVk) = ParseKeyChord(key);
         string normState = NormalizeKeyState(keyState);
+        EnsureChordNotReservedPanic(modifiers, mainVk, normState);
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         if (hwnd == IntPtr.Zero)
         {
             return;
@@ -2590,8 +2681,10 @@ public static class InputInjector
 
     public static void SendKeyStealth(IntPtr hwnd, string key, string keyState = "tap", int? holdMs = null)
     {
-        _ = ParseKeyChord(key);
-        _ = NormalizeKeyState(keyState);
+        var (modifiers, mainVk) = ParseKeyChord(key);
+        string normState = NormalizeKeyState(keyState);
+        EnsureChordNotReservedPanic(modifiers, mainVk, normState);
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         WaitIfPhysicalMouseDown();
         IntPtr savedFg = NativeMethods.GetForegroundWindow();
 
@@ -2614,6 +2707,8 @@ public static class InputInjector
     {
         var (modifiers, mainVk) = ParseKeyChord(key);
         string normState = NormalizeKeyState(keyState);
+        EnsureChordNotReservedPanic(modifiers, mainVk, normState);
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         int inputSize = Marshal.SizeOf<NativeMethods.INPUT>();
 
         FocusWindowIfNeeded(hwnd, 8.0);
@@ -2810,6 +2905,10 @@ public static class InputInjector
             throw new ArgumentException("repeat > 1 is only supported when key_state is 'tap'.");
         }
 
+        var (parsedMods, parsedMainVk) = ParseKeyChord(key);
+        EnsureChordNotReservedPanic(parsedMods, parsedMainVk, normState);
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+
         bool isHw = normMethod is "global" or "hardware" or "stealth";
         for (int i = 0; i < repeat; i++)
         {
@@ -2867,6 +2966,8 @@ public static class InputInjector
         {
             throw new InvalidOperationException($"unknown element_index '{elementIndex}'");
         }
+
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         var valPattern = element.Patterns.Value.PatternOrDefault;
         if (valPattern == null)
@@ -2962,6 +3063,8 @@ public static class InputInjector
         {
             throw new InvalidOperationException($"unknown element_index '{elementIndex}'");
         }
+
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         var mode = TextSelectionModeExtensions.Parse(selectionMode);
 

@@ -15,6 +15,24 @@ public sealed class AppDescriptor
     public int PID { get; set; }
 }
 
+public sealed class RunningAppItem
+{
+    [JsonPropertyName("pid")]
+    public int Pid { get; set; }
+
+    [JsonPropertyName("target")]
+    public string Target { get; set; } = string.Empty;
+
+    [JsonPropertyName("processName")]
+    public string ProcessName { get; set; } = string.Empty;
+
+    [JsonPropertyName("windowTitle")]
+    public string WindowTitle { get; set; } = string.Empty;
+
+    [JsonPropertyName("hwnd")]
+    public string Hwnd { get; set; } = string.Empty;
+}
+
 public sealed class Frame
 {
     [JsonPropertyName("x")]
@@ -182,6 +200,10 @@ public sealed class AppSnapshot
     [JsonPropertyName("screenshotMimeType")]
     public string ScreenshotMimeType { get; set; } = "image/png";
 
+    [JsonPropertyName("fresh_frame_acquired")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? FreshFrameAcquired { get; set; }
+
     public string RenderedText()
     {
         var appRef = string.IsNullOrEmpty(App.BundleIdentifier) ? App.Name : App.BundleIdentifier;
@@ -204,6 +226,11 @@ public sealed class AppSnapshot
         else if (ClientOnly)
         {
             lines.Add("Screenshot coordinate space: client (title bar and window borders excluded).");
+        }
+
+        if (FreshFrameAcquired.HasValue)
+        {
+            lines.Add($"fresh_frame_acquired: {(FreshFrameAcquired.Value ? "true" : "false")}");
         }
 
         if (AccessibilityOmitted)
@@ -431,6 +458,15 @@ public sealed class ToolCallResult
     [JsonPropertyName("isError")]
     public bool IsError { get; set; }
 
+    [JsonIgnore]
+    public ProblemDetails? Problem { get; set; }
+
+    [JsonIgnore]
+    public TimesliceBatchResult? TimesliceResult { get; set; }
+
+    [JsonIgnore]
+    public int? HttpStatusCode { get; set; }
+
     public static ToolCallResult TextResult(string text, bool isError = false) =>
         new()
         {
@@ -494,6 +530,10 @@ public sealed class WindowManagementResult
 
     [JsonPropertyName("bounds")]
     public Frame Bounds { get; set; } = new();
+
+    [JsonPropertyName("fresh_frame_acquired")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? FreshFrameAcquired { get; set; }
 }
 
 public sealed class DisplayDescriptor
@@ -540,6 +580,10 @@ public sealed class ScreenSnapshot
 
     [JsonPropertyName("displays")]
     public List<DisplayDescriptor> Displays { get; set; } = [];
+
+    [JsonPropertyName("fresh_frame_acquired")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? FreshFrameAcquired { get; set; }
 }
 
 public sealed class ReleaseInputsResult
@@ -773,6 +817,10 @@ public sealed class VisionProbeResult
 
     [JsonPropertyName("regions")]
     public List<RegionProbeResult> Regions { get; set; } = [];
+
+    [JsonPropertyName("fresh_frame_acquired")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? FreshFrameAcquired { get; set; }
 }
 
 public sealed class VisionWaitResult
@@ -866,3 +914,130 @@ public sealed class SharedFrameStatusResult
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? OwnerPid { get; set; }
 }
+
+public sealed class TimesliceStep
+{
+    [JsonPropertyName("hold")]
+    public List<string>? Hold { get; set; }
+
+    [JsonPropertyName("tap")]
+    public List<string>? Tap { get; set; }
+
+    [JsonPropertyName("delta_x")]
+    public double? DeltaX { get; set; }
+
+    [JsonPropertyName("delta_y")]
+    public double? DeltaY { get; set; }
+
+    [JsonPropertyName("x")]
+    public double? X { get; set; }
+
+    [JsonPropertyName("y")]
+    public double? Y { get; set; }
+
+    [JsonPropertyName("wheel_delta")]
+    public double? WheelDelta { get; set; }
+
+    [JsonPropertyName("hwheel_delta")]
+    public double? HWheelDelta { get; set; }
+
+    [JsonPropertyName("duration_ms")]
+    public double? DurationMs { get; set; }
+
+    [JsonPropertyName("tap_ms")]
+    public double? TapMs { get; set; }
+}
+
+public sealed class TimesliceBatchResult
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = "completed";
+
+    [JsonPropertyName("completed_slices")]
+    public int CompletedSlices { get; set; }
+
+    [JsonPropertyName("total_slices")]
+    public int TotalSlices { get; set; }
+
+    [JsonPropertyName("resume_from_slice")]
+    public int ResumeFromSlice { get; set; }
+
+    [JsonPropertyName("planned_duration_ms")]
+    public double PlannedDurationMs { get; set; }
+
+    [JsonPropertyName("elapsed_ms")]
+    public double ElapsedMs { get; set; }
+
+    [JsonPropertyName("max_drift_ms")]
+    public double MaxDriftMs { get; set; }
+
+    [JsonPropertyName("method")]
+    public string Method { get; set; } = "hardware";
+
+    [JsonPropertyName("coordinate_space")]
+    public string CoordinateSpace { get; set; } = "screen";
+
+    [JsonPropertyName("focus_pause_count")]
+    public int FocusPauseCount { get; set; }
+
+    [JsonPropertyName("focus_paused_ms")]
+    public double FocusPausedMs { get; set; }
+
+    [JsonPropertyName("handoff_state")]
+    public string HandoffState { get; set; } = "none";
+
+    [JsonPropertyName("retained_inputs")]
+    public List<string> RetainedInputs { get; set; } = [];
+
+    [JsonPropertyName("handoff_grace_ms")]
+    public int HandoffGraceMs { get; set; }
+
+    [JsonPropertyName("fresh_frame_acquired")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public bool? FreshFrameAcquired { get; set; }
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = [];
+
+    [JsonPropertyName("error")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Error { get; set; }
+}
+
+public abstract class TimesliceValidationException(string errorSlug, string problemTitle, string message)
+    : ArgumentException(message)
+{
+    public string ErrorSlug { get; } = errorSlug;
+    public string ProblemTitle { get; } = problemTitle;
+
+    public ProblemDetails ToProblemDetails(string? instance = null) =>
+        new()
+        {
+            Type = $"urn:terkirdo:error:{ErrorSlug}",
+            Title = ProblemTitle,
+            Status = 400,
+            Detail = Message,
+            Instance = instance
+        };
+}
+
+public sealed class ReservedChordException(string message = "Synthetic 'Ctrl+F12' is reserved exclusively for the physical emergency stop brake and cannot be injected.")
+    : TimesliceValidationException("reserved-chord", "Reserved Emergency Stop Chord", message);
+
+public sealed class InvalidSliceBoundsException(string message)
+    : TimesliceValidationException("invalid-slice-bounds", "Invalid Timeslice Bounds", message);
+
+public sealed class UnsupportedWithModeException(string message)
+    : TimesliceValidationException("unsupported-with-mode", "Unsupported Parameter With Mode", message);
+
+public sealed class ConflictingPointerFieldsException(string message)
+    : TimesliceValidationException("conflicting-pointer-fields", "Conflicting Pointer Fields", message);
+
+public sealed class InvalidKeyTokenException(string message)
+    : TimesliceValidationException("invalid-key-token", "Invalid Input Token", message);
+
+public sealed class EmergencyStoppedException(string message = "Emergency stop (Ctrl+F12) triggered; synthetic input halted and held inputs released.")
+    : InvalidOperationException(message);

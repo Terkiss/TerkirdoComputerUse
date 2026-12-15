@@ -105,6 +105,43 @@ public sealed class ToolHandlers
             },
             new ToolDefinition
             {
+                Name = "execute_timeslices",
+                Description = "Execute a stateful, QPC-scheduled multi-input timeslice matrix (1..600 slices, 8..1000ms per slice, <= 30s batch cap) with Set-Diff chord continuity (zero redundant KEYUP/KEYDOWN), sub-slice tap pulses, zero-remainder SplitEvenly 3D camera deltas, 2D client/window/screen pointer placement, non-blocking post-ActionLock handoff_grace_ms continuity, PID-aware FocusInterlock, ensure_fresh_after_focus, and Ctrl+F12 PanicBrake safety. This tool is part of plugin `Computer Use`.",
+                Annotations = defaultAnnot,
+                InputSchema = ObjectSchema(new()
+                {
+                    ["app"] = StringProperty("Optional target app name, window title, numeric PID, or 'pid:<id>'. Omit (with pid omitted) for global desktop mode."),
+                    ["pid"] = PositiveIntegerProperty(pidDesc),
+                    ["method"] = EnumStringProperty("Input delivery method: hardware (default), global, stealth, app_post, or auto.", ["hardware", "global", "stealth", "app_post", "auto"]),
+                    ["coordinate_space"] = EnumStringProperty("Coordinate reference frame when slices specify 2D (x, y): 'client' (default when targeting an app/pid), 'window', or 'screen'.", ["client", "window", "screen"]),
+                    ["slice_ms"] = BoundedNumberProperty("Default slice duration in milliseconds (8.0..1000.0). Defaults to 33.3333 (30Hz).", 8.0, 1000.0),
+                    ["tap_ms"] = NumberProperty("Optional default intra-slice tap pulse duration in milliseconds (1.0..slice_ms-2.5; defaults to min(16.0, dur*0.5) on hardware or 0 on app_post)."),
+                    ["total_delta_x"] = NumberProperty("Optional batch-wide relative horizontal 3D camera motion distributed across all slices via zero-remainder SplitEvenly (mutually exclusive with per-slice delta_x/delta_y and x/y)."),
+                    ["total_delta_y"] = NumberProperty("Optional batch-wide relative vertical 3D camera motion distributed across all slices via zero-remainder SplitEvenly (mutually exclusive with per-slice delta_x/delta_y and x/y)."),
+                    ["focus_policy"] = EnumStringProperty("External foreground focus loss policy when targeting an app/pid: 'abort' (default, returns 409 focus_lost) or 'pause_and_resume' (releases holds, polls at 16ms, shifts QPC epoch, and re-asserts holds on regain).", ["abort", "pause_and_resume"]),
+                    ["focus_timeout_ms"] = BoundedIntegerProperty("Cumulative focus wait budget in milliseconds for 'pause_and_resume' (100..30000, runtime-clamped so total ActionLock residency <= 30000ms). Defaults to 5000.", 100, 30000),
+                    ["allow_same_pid"] = BooleanProperty("Treat child/popup/modal windows owned by the same target PID as focused. Defaults to true."),
+                    ["ensure_fresh_after_focus"] = BooleanProperty("If true, actively pumps dominant-monitor DXGI SurfaceFrameGeneration up to 80ms after foreground activation or focus regain before slice injection. Defaults to false."),
+                    ["handoff_grace_ms"] = BoundedIntegerProperty("Post-ActionLock hold retention grace window in milliseconds (0..2000) for zero-gap cross-batch combo continuity (0 releases all holds immediately). Defaults to 100.", 0, 2000),
+                    ["handoff_release_keys"] = new Dictionary<string, object?>
+                    {
+                        ["type"] = "array",
+                        ["description"] = "Optional list of held tokens to release immediately at batch completion while retaining remaining holds across handoff_grace_ms.",
+                        ["items"] = new Dictionary<string, object?> { ["type"] = "string" }
+                    },
+                    ["skip_snapshot"] = BooleanProperty("Skips post-batch UIA tree rebuild and screenshot capture. Defaults to true."),
+                    ["slices"] = new Dictionary<string, object?>
+                    {
+                        ["type"] = "array",
+                        ["minItems"] = 1,
+                        ["maxItems"] = 600,
+                        ["description"] = "Ordered list of 1..600 timeslice step objects: {hold?: string[], tap?: string[], delta_x?: number, delta_y?: number, x?: number, y?: number, wheel_delta?: number, hwheel_delta?: number, duration_ms?: 8..1000, tap_ms?: number}. Mouse buttons use 'lmb'/'rmb'/'mmb'; 'left'/'right'/'up'/'down' are strictly Arrow keys.",
+                        ["items"] = new Dictionary<string, object?> { ["type"] = "object", ["additionalProperties"] = true }
+                    }
+                }, ["slices"])
+            },
+            new ToolDefinition
+            {
                 Name = "probe_screen",
                 Description = "Sub-millisecond UIA-less game perception sensor. Captures a single tight bounding box without PNG/JPEG/Base64 encoding and computes RGB point matches, 64-bit FNV-1a region hashes, color match ratios, and matching-pixel center-of-mass (centroidX, centroidY) in the requested coordinate_space. This tool is part of plugin `Computer Use`.",
                 Annotations = readOnlyAnnot,
@@ -127,7 +164,8 @@ public sealed class ToolHandlers
                         ["maxItems"] = 32,
                         ["description"] = "Up to 32 rectangular regions: {x, y, width, height, label?, target_hex?, tolerance? (0..255, default 24)} returning fnv1aHash, matchRatio, and centroidX/centroidY.",
                         ["items"] = new Dictionary<string, object?> { ["type"] = "object", ["additionalProperties"] = true }
-                    }
+                    },
+                    ["ensure_fresh_after_focus"] = BooleanProperty("If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a recent foreground switch so a newly composited frame is probed. Defaults to false.")
                 }, [])
             },
             new ToolDefinition
@@ -162,7 +200,7 @@ public sealed class ToolHandlers
                     ["on_match"] = new Dictionary<string, object?>
                     {
                         ["type"] = "object",
-                        ["description"] = "Optional immediate (<2ms) reaction on match: {type: 'click'|'move_mouse'|'press_key'|'drag'|'scroll'|'batch_actions'|'release_inputs', target?: '@centroid'|'@centroid:<label>', use_matched_centroid?: bool, offset_x?: number, offset_y?: number, ...}.",
+                        ["description"] = "Optional immediate (<2ms) reaction on match: {type: 'click'|'move_mouse'|'press_key'|'drag'|'scroll'|'batch_actions'|'execute_timeslices'|'release_inputs', target?: '@centroid'|'@centroid:<label>', use_matched_centroid?: bool, offset_x?: number, offset_y?: number, ...}.",
                         ["additionalProperties"] = true
                     }
                 }, [])
@@ -246,7 +284,8 @@ public sealed class ToolHandlers
                     ["region_x"] = NumberProperty("Optional window/client-relative ROI X coordinate in pixels (requires region_y, region_width, region_height)."),
                     ["region_y"] = NumberProperty("Optional window/client-relative ROI Y coordinate in pixels (requires region_x, region_width, region_height)."),
                     ["region_width"] = NumberProperty("Optional window/client-relative ROI width in pixels (> 0)."),
-                    ["region_height"] = NumberProperty("Optional window/client-relative ROI height in pixels (> 0).")
+                    ["region_height"] = NumberProperty("Optional window/client-relative ROI height in pixels (> 0)."),
+                    ["ensure_fresh_after_focus"] = BooleanProperty("If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch so a fresh frame is captured. Defaults to false.")
                 }, ["app"])
             },
             new ToolDefinition
@@ -430,7 +469,8 @@ public sealed class ToolHandlers
                     ["x"] = NumberProperty("Target X coordinate for move/resize"),
                     ["y"] = NumberProperty("Target Y coordinate for move/resize"),
                     ["width"] = NumberProperty("Target width for resize"),
-                    ["height"] = NumberProperty("Target height for resize")
+                    ["height"] = NumberProperty("Target height for resize"),
+                    ["ensure_fresh_after_focus"] = BooleanProperty("If true on 'focus' or 'restore', actively pumps dominant-monitor DXGI SurfaceFrameGeneration up to 80ms after activation and returns fresh_frame_acquired. Defaults to false.")
                 }, ["action"])
             },
             new ToolDefinition
@@ -446,7 +486,8 @@ public sealed class ToolHandlers
                     ["width"] = NumberProperty("Optional ROI width in pixels (> 0, requires x, y, height)."),
                     ["height"] = NumberProperty("Optional ROI height in pixels (> 0, requires x, y, width)."),
                     ["format"] = EnumStringProperty("Optional image format override: png or jpg.", ["png", "jpg", "jpeg"]),
-                    ["max_dimension"] = BoundedIntegerProperty("Optional maximum long-edge dimension override (>= 64).", 64, 16384)
+                    ["max_dimension"] = BoundedIntegerProperty("Optional maximum long-edge dimension override (>= 64).", 64, 16384),
+                    ["ensure_fresh_after_focus"] = BooleanProperty("If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a recent foreground switch so a fresh frame is captured. Defaults to false.")
                 }, [])
             },
             new ToolDefinition
@@ -508,6 +549,9 @@ public sealed class ToolHandlers
                     return ActionLock.Execute(() => MoveMouseLocked(args));
                 case "follow_trajectory":
                     return ActionLock.Execute(() => FollowTrajectoryLocked(args));
+                case "execute_timeslices":
+                case "timeslices":
+                    return ActionLock.Execute(() => ExecuteTimeslicesLocked(args), timeoutMs: 35_000);
                 case "probe_screen":
                     return ProbeScreen(args);
                 case "wait_for":
@@ -548,6 +592,14 @@ public sealed class ToolHandlers
                     return ToolCallResult.TextResult($"unsupportedTool(\"{name}\")", isError: true);
             }
         }
+        catch (TimesliceValidationException ex)
+        {
+            return FromValidationException(ex);
+        }
+        catch (EmergencyStoppedException ex)
+        {
+            return FromEmergencyStoppedException(ex);
+        }
         catch (Exception ex)
         {
             return ToolCallResult.TextResult(ex.Message, isError: true);
@@ -558,7 +610,10 @@ public sealed class ToolHandlers
     /// Dispatches an action when the caller ALREADY holds ActionLock (used by ExecuteBatchLocked,
     /// VisionWaitService on_match reactions, and WebSocketControlHub InputWorkerTask so ActionLock is never re-entered).
     /// </summary>
-    internal ToolCallResult ExecuteActionLocked(string name, Dictionary<string, object?> args)
+    internal ToolCallResult ExecuteActionLocked(string name, Dictionary<string, object?> args) =>
+        ExecuteActionLocked(name, args, CancellationToken.None);
+
+    internal ToolCallResult ExecuteActionLocked(string name, Dictionary<string, object?> args, CancellationToken cancellationToken)
     {
         try
         {
@@ -567,6 +622,7 @@ public sealed class ToolHandlers
                 "click" => ClickLocked(args),
                 "move_mouse" or "move-mouse" => MoveMouseLocked(args),
                 "follow_trajectory" or "trajectory" => FollowTrajectoryLocked(args),
+                "execute_timeslices" or "timeslices" or "execute-timeslices" => ExecuteTimeslicesLocked(args, cancellationToken),
                 "perform_secondary_action" or "secondary" => PerformSecondaryActionLocked(args),
                 "scroll" => ScrollLocked(args),
                 "drag" => DragLocked(args),
@@ -581,10 +637,50 @@ public sealed class ToolHandlers
                 _ => ToolCallResult.TextResult($"unsupportedLockedAction(\"{name}\")", isError: true)
             };
         }
+        catch (TimesliceValidationException ex)
+        {
+            return FromValidationException(ex);
+        }
+        catch (EmergencyStoppedException ex)
+        {
+            return FromEmergencyStoppedException(ex);
+        }
         catch (Exception ex)
         {
             return ToolCallResult.TextResult(ex.Message, isError: true);
         }
+    }
+
+    private static ToolCallResult FromValidationException(TimesliceValidationException ex)
+    {
+        var problem = ex.ToProblemDetails();
+        return new ToolCallResult
+        {
+            Content = [new ContentItem { Type = "text", Text = ex.Message }],
+            IsError = true,
+            Problem = problem,
+            HttpStatusCode = problem.Status
+        };
+    }
+
+    private static ToolCallResult FromEmergencyStoppedException(EmergencyStoppedException ex)
+    {
+        var payload = new TimesliceBatchResult
+        {
+            Ok = false,
+            Status = "emergency_stopped",
+            HandoffState = "released",
+            RetainedInputs = [],
+            Warnings = [],
+            Error = ex.Message
+        };
+        return new ToolCallResult
+        {
+            Content = [new ContentItem { Type = "text", Text = JsonSerializer.Serialize(payload, JsonOptions) }],
+            IsError = true,
+            TimesliceResult = payload,
+            HttpStatusCode = 409
+        };
     }
 
     private static (int? Pid, string? Error) GetOptionalStrictPid(Dictionary<string, object?> args)
@@ -664,6 +760,7 @@ public sealed class ToolHandlers
         bool includeAx = GetOptionalBool(args, "include_ax") ?? GetOptionalBool(args, "includeAx") ?? true;
         bool includeScreenshot = GetOptionalBool(args, "include_screenshot") ?? GetOptionalBool(args, "includeScreenshot") ?? true;
         bool clientOnly = GetOptionalBool(args, "client_only") ?? GetOptionalBool(args, "clientOnly") ?? false;
+        bool ensureFreshAfterFocus = GetOptionalBool(args, "ensure_fresh_after_focus") ?? GetOptionalBool(args, "ensureFreshAfterFocus") ?? false;
         string? windowPlacement = GetOptionalString(args, "window_placement") ?? GetOptionalString(args, "windowPlacement");
 
         double? regionX = GetOptionalDouble(args, "region_x") ?? GetOptionalDouble(args, "regionX");
@@ -690,6 +787,31 @@ public sealed class ToolHandlers
             regionHeight,
             clientOnly,
             pid);
+
+        if (ensureFreshAfterFocus)
+        {
+            IntPtr snapHwnd = snapshot.WindowHandle.HasValue ? new IntPtr(snapshot.WindowHandle.Value) : IntPtr.Zero;
+            snapshot.FreshFrameAcquired = WindowManager.EnsureFreshFrameForObservation(snapHwnd, null);
+            if (includeScreenshot && snapHwnd != IntPtr.Zero)
+            {
+                string refreshedMime = snapshot.ScreenshotMimeType;
+                string? refreshedShot = ScreenCapture.CaptureWindowImageBase64(
+                    snapshot.WindowBounds,
+                    snapHwnd,
+                    out refreshedMime,
+                    regionX,
+                    regionY,
+                    regionWidth,
+                    regionHeight,
+                    clientOnly: clientOnly);
+                if (!string.IsNullOrEmpty(refreshedShot))
+                {
+                    snapshot.ScreenshotPngBase64 = refreshedShot;
+                    snapshot.ScreenshotMimeType = refreshedMime;
+                    snapshot.ScreenshotUnavailable = false;
+                }
+            }
+        }
 
         return snapshot.ToToolCallResult();
     }
@@ -762,6 +884,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult ClickLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("click");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -881,6 +1004,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult MoveMouseLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("move_mouse");
         string? app = GetOptionalString(args, "app");
         var (pid, pidErr) = GetOptionalStrictPid(args);
         if (pidErr != null)
@@ -1004,6 +1128,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult PerformSecondaryActionLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("perform_secondary_action");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -1039,12 +1164,14 @@ public sealed class ToolHandlers
             return ToolCallResult.TextResult($"unknown element_index \"{elementIndexStr}\"", isError: true);
         }
 
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         InputInjector.PerformSecondaryAction(uiaElement, action, idx);
         return FinalizeAction(app, pid, targetLabel, skipSnapshot, "perform_secondary_action", currentSnapshot?.ClientOnly == true);
     }
 
     internal ToolCallResult ScrollLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("scroll");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -1174,6 +1301,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult DragLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("drag");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -1249,6 +1377,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult TypeTextLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("type_text");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -1297,6 +1426,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult PressKeyLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("press_key");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -1312,6 +1442,10 @@ public sealed class ToolHandlers
         string? keyState = GetOptionalString(args, "key_state")
                            ?? GetOptionalString(args, "keyState")
                            ?? GetOptionalString(args, "action");
+        string normPreviewState = InputInjector.NormalizeKeyState(keyState);
+        var (previewMods, previewMainVk) = InputInjector.ParseKeyChord(key);
+        InputInjector.EnsureChordNotReservedPanic(previewMods, previewMainVk, normPreviewState);
+
         int? holdMs = GetOptionalInt(args, "hold_ms") ?? GetOptionalInt(args, "holdMs");
         int repeat = GetOptionalInt(args, "repeat") ?? 1;
         int repeatIntervalMs = GetOptionalInt(args, "repeat_interval_ms") ?? GetOptionalInt(args, "repeatIntervalMs") ?? 15;
@@ -1339,6 +1473,8 @@ public sealed class ToolHandlers
     {
         try
         {
+            PanicBrake.EnsureArmedOnActionEntry("batch_actions");
+
             string? defaultApp = GetOptionalString(args, "app");
             var (defaultPid, pidErr) = GetOptionalStrictPid(args);
             if (pidErr != null)
@@ -1366,15 +1502,29 @@ public sealed class ToolHandlers
                 return ToolCallResult.TextResult("batch_actions requires between 1 and 200 steps", isError: true);
             }
 
+            // Upfront 0-syscall validation of nested execute_timeslices and synthetic Ctrl+F12 chords across all steps
+            PreValidateBatchStepsZeroSyscall(stepList);
+
+            // Drain any pending timeslice handoff before executing batch steps
+            _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+
+            long batchReleaseEpoch = ActiveInputTracker.ReleaseEpoch;
             var sw = Stopwatch.StartNew();
             int executedSteps = 0;
             bool releasedOnError = false;
             string? firstError = null;
+            ProblemDetails? firstProblem = null;
             string? lastTargetApp = defaultApp;
             int? lastTargetPid = defaultPid;
 
             for (int i = 0; i < stepList.Count; i++)
             {
+                if (PanicBrake.PollAndTripIfPressed("batch_actions"))
+                {
+                    _ = ActiveInputTracker.ReleaseAll();
+                    throw new EmergencyStoppedException();
+                }
+
                 var rawStep = stepList[i];
                 var stepArgs = new Dictionary<string, object?>(rawStep, StringComparer.OrdinalIgnoreCase);
 
@@ -1408,7 +1558,16 @@ public sealed class ToolHandlers
                         {
                             throw new ArgumentException("wait step requires 'ms' between 0 and 30000.");
                         }
-                        PrecisionTimer.WaitMs(waitMs.Value);
+                        var waitRes = PrecisionTimer.WaitMsInterruptible(
+                            waitMs.Value,
+                            CancellationToken.None,
+                            batchReleaseEpoch,
+                            "batch_actions");
+                        if (waitRes == TimerWaitOutcome.EmergencyStopped || PanicBrake.IsTripped)
+                        {
+                            _ = ActiveInputTracker.ReleaseAll();
+                            throw new EmergencyStoppedException();
+                        }
                         executedSteps++;
                         continue;
                     }
@@ -1416,6 +1575,7 @@ public sealed class ToolHandlers
                     if (normType == "release_inputs")
                     {
                         _ = ActiveInputTracker.ReleaseAll();
+                        batchReleaseEpoch = ActiveInputTracker.ReleaseEpoch;
                         executedSteps++;
                         continue;
                     }
@@ -1423,6 +1583,11 @@ public sealed class ToolHandlers
                     if (normType is "wait_for" or "wait-for")
                     {
                         throw new ArgumentException("Nested 'wait_for' inside batch_actions is forbidden to prevent ActionLock starvation.");
+                    }
+
+                    if (normType is "execute_timeslices" or "timeslices" or "execute-timeslices")
+                    {
+                        throw new UnsupportedWithModeException("Nested 'execute_timeslices' inside batch_actions is forbidden.");
                     }
 
                     if (normType is not ("press_key" or "click" or "move_mouse" or "follow_trajectory" or "type_text" or "scroll" or "drag"))
@@ -1487,13 +1652,38 @@ public sealed class ToolHandlers
                         _ => ToolCallResult.TextResult($"Unsupported step '{normType}'", isError: true)
                     };
 
+                    if (stepRes.HttpStatusCode == 409)
+                    {
+                        _ = ActiveInputTracker.ReleaseAll();
+                        throw new EmergencyStoppedException(stepRes.TimesliceResult?.Error ?? "Emergency stop (Ctrl+F12) triggered.");
+                    }
+
                     if (stepRes.IsError)
                     {
+                        firstProblem ??= stepRes.Problem;
                         string errDetail = stepRes.Content.FirstOrDefault()?.Text ?? "Unknown step error";
                         throw new InvalidOperationException(errDetail);
                     }
 
                     executedSteps++;
+                }
+                catch (EmergencyStoppedException)
+                {
+                    throw;
+                }
+                catch (TimesliceValidationException ex)
+                {
+                    firstProblem ??= ex.ToProblemDetails();
+                    firstError ??= $"Step {i} ({normType}): {ex.Message}";
+                    if (releaseOnError)
+                    {
+                        _ = ActiveInputTracker.ReleaseAll();
+                        releasedOnError = true;
+                    }
+                    if (stopOnError)
+                    {
+                        break;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1524,7 +1714,13 @@ public sealed class ToolHandlers
             string summaryJson = JsonSerializer.Serialize(batchSummary, JsonOptions);
             if (!batchSummary.Ok || skipSnapshot || (string.IsNullOrWhiteSpace(lastTargetApp) && !lastTargetPid.HasValue))
             {
-                return ToolCallResult.TextResult(summaryJson, isError: !batchSummary.Ok);
+                var res = ToolCallResult.TextResult(summaryJson, isError: !batchSummary.Ok);
+                if (firstProblem != null)
+                {
+                    res.Problem = firstProblem;
+                    res.HttpStatusCode = firstProblem.Status;
+                }
+                return res;
             }
 
             PrecisionTimer.WaitMs(12);
@@ -1534,14 +1730,127 @@ public sealed class ToolHandlers
             snapResult.Content.Insert(0, new ContentItem { Type = "text", Text = summaryJson });
             return snapResult;
         }
+        catch (TimesliceValidationException ex)
+        {
+            return FromValidationException(ex);
+        }
+        catch (EmergencyStoppedException ex)
+        {
+            return FromEmergencyStoppedException(ex);
+        }
         catch (Exception ex)
         {
             return ToolCallResult.TextResult(ex.Message, isError: true);
         }
     }
 
+    private static void PreValidateBatchStepsZeroSyscall(List<Dictionary<string, object?>> stepList)
+    {
+        var simulatedHeldVks = new HashSet<int>();
+        if (ActiveInputTracker.IsAnyCtrlHeld())
+        {
+            simulatedHeldVks.Add(PanicBrake.VK_CONTROL);
+        }
+        if (ActiveInputTracker.IsKeyHeld(PanicBrake.VK_F12))
+        {
+            simulatedHeldVks.Add(PanicBrake.VK_F12);
+        }
+
+        for (int i = 0; i < stepList.Count; i++)
+        {
+            var step = new Dictionary<string, object?>(stepList[i], StringComparer.OrdinalIgnoreCase);
+            string? rawType = GetOptionalString(step, "type") ?? GetOptionalString(step, "action");
+            if (string.IsNullOrWhiteSpace(rawType))
+            {
+                continue;
+            }
+
+            string normType = rawType.Trim().ToLowerInvariant();
+            if (normType is "execute_timeslices" or "timeslices" or "execute-timeslices")
+            {
+                throw new UnsupportedWithModeException("Nested 'execute_timeslices' inside batch_actions is forbidden.");
+            }
+
+            if (normType is "release_inputs" or "release-inputs")
+            {
+                simulatedHeldVks.Clear();
+                continue;
+            }
+
+            if (normType is "press_key" or "press-key")
+            {
+                if (step.TryGetValue("action", out var actVal) &&
+                    string.Equals(actVal?.ToString()?.Trim(), "press_key", StringComparison.OrdinalIgnoreCase))
+                {
+                    step.Remove("action");
+                }
+
+                string? key = GetOptionalString(step, "key");
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    continue;
+                }
+
+                string stateRaw = GetOptionalString(step, "key_state")
+                                  ?? GetOptionalString(step, "keyState")
+                                  ?? GetOptionalString(step, "action")
+                                  ?? "tap";
+                string normState = stateRaw.Trim().ToLowerInvariant();
+                if (normState is not ("tap" or "down" or "up"))
+                {
+                    continue;
+                }
+
+                List<int> mods;
+                int mainVk;
+                try
+                {
+                    (mods, mainVk) = InputInjector.ParseKeyChord(key);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                bool candCtrl = PanicBrake.IsCtrlVk(mainVk) || mods.Any(PanicBrake.IsCtrlVk);
+                bool candF12 = mainVk == PanicBrake.VK_F12 || mods.Contains(PanicBrake.VK_F12);
+
+                if (normState != "up")
+                {
+                    if (candCtrl && candF12)
+                    {
+                        throw new ReservedChordException();
+                    }
+
+                    bool heldCtrl = simulatedHeldVks.Any(PanicBrake.IsCtrlVk);
+                    bool heldF12 = simulatedHeldVks.Contains(PanicBrake.VK_F12);
+                    if ((candCtrl && heldF12) || (candF12 && heldCtrl))
+                    {
+                        throw new ReservedChordException();
+                    }
+
+                    if (normState == "down")
+                    {
+                        foreach (int m in mods) simulatedHeldVks.Add(m);
+                        simulatedHeldVks.Add(mainVk);
+                    }
+                }
+                else
+                {
+                    foreach (int m in mods) simulatedHeldVks.Remove(m);
+                    simulatedHeldVks.Remove(mainVk);
+                    if (PanicBrake.IsCtrlVk(mainVk) || mods.Any(PanicBrake.IsCtrlVk))
+                    {
+                        simulatedHeldVks.RemoveWhere(PanicBrake.IsCtrlVk);
+                    }
+                }
+            }
+        }
+    }
+
     internal ToolCallResult FollowTrajectoryLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("follow_trajectory");
         string? app = GetOptionalString(args, "app");
         var (pid, pidErr) = GetOptionalStrictPid(args);
         if (pidErr != null)
@@ -1639,6 +1948,328 @@ public sealed class ToolHandlers
         var snapResult = refreshed.ToToolCallResult();
         snapResult.Content.Insert(0, new ContentItem { Type = "text", Text = summaryJson });
         return snapResult;
+    }
+
+    internal ToolCallResult ExecuteTimeslicesLocked(
+        Dictionary<string, object?> args,
+        CancellationToken cancellationToken = default)
+    {
+        // 1. Check PanicBrake auto-rearm / held-on-entry BEFORE any validation or OS syscall
+        PanicBrake.EnsureArmedOnActionEntry("execute_timeslices");
+
+        string? app = GetOptionalString(args, "app");
+        var (pid, pidErr) = GetOptionalStrictPid(args);
+        if (pidErr != null)
+        {
+            throw new InvalidSliceBoundsException(pidErr);
+        }
+
+        if (args.TryGetValue("humanize", out var rawHum) && rawHum != null)
+        {
+            HumanizeProfile humProfile;
+            try
+            {
+                humProfile = HumanizedPhysics.ResolveProfile(rawHum, isTrajectoryTool: true);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new UnsupportedWithModeException(ex.Message);
+            }
+
+            if (humProfile != HumanizeProfile.None)
+            {
+                throw new UnsupportedWithModeException(
+                    "humanize profiles other than 'none' are not supported on execute_timeslices; use follow_trajectory for continuous curved paths.");
+            }
+        }
+
+        bool hasTargetApp = !string.IsNullOrWhiteSpace(app) || pid.HasValue;
+        string? method = GetOptionalString(args, "method");
+        string? coordinateSpace = GetOptionalCoordinateSpace(args);
+        double sliceMs = ReadRequiredOrDefaultFiniteDouble(args, "slice_ms", "sliceMs", TimesliceEngine.DefaultSliceMs);
+        double? tapMs = ReadOptionalFiniteDouble(args, "tap_ms", "tapMs");
+        double? totalDeltaX = ReadOptionalFiniteDouble(args, "total_delta_x", "totalDeltaX");
+        double? totalDeltaY = ReadOptionalFiniteDouble(args, "total_delta_y", "totalDeltaY");
+        string? focusPolicy = GetOptionalString(args, "focus_policy") ?? GetOptionalString(args, "focusPolicy");
+        int focusTimeoutMs = ReadOptionalStrictInt(args, "focus_timeout_ms", "focusTimeoutMs") ?? TimesliceEngine.DefaultFocusTimeoutMs;
+        bool allowSamePid = GetOptionalBool(args, "allow_same_pid") ?? GetOptionalBool(args, "allowSamePid") ?? true;
+        bool ensureFreshAfterFocus = GetOptionalBool(args, "ensure_fresh_after_focus") ?? GetOptionalBool(args, "ensureFreshAfterFocus") ?? false;
+        int handoffGraceMs = ReadOptionalStrictInt(args, "handoff_grace_ms", "handoffGraceMs") ?? TimesliceEngine.DefaultHandoffGraceMs;
+        List<string>? handoffReleaseKeys = ExtractOptionalStringList(args, "handoff_release_keys", "handoffReleaseKeys");
+        bool skipSnapshot = IsSkipSnapshot(args, defaultValue: true);
+
+        var slices = ExtractTimesliceSteps(args);
+        AppSnapshot? currentSnapshot = hasTargetApp ? _automationService.GetCurrentSnapshot(app, pid) : null;
+
+        // 2. Upfront 0-syscall validation & compilation BEFORE ResolveApp
+        var preReq = new TimesliceExecutionRequest
+        {
+            App = app,
+            Pid = pid,
+            HasTargetApp = hasTargetApp,
+            TargetHwnd = IntPtr.Zero,
+            TargetPid = pid ?? 0,
+            WindowBounds = currentSnapshot?.WindowBounds,
+            SnapshotClientOnly = currentSnapshot?.ClientOnly == true,
+            Method = method,
+            CoordinateSpace = coordinateSpace,
+            SliceMs = sliceMs,
+            TapMs = tapMs,
+            TotalDeltaX = totalDeltaX,
+            TotalDeltaY = totalDeltaY,
+            FocusPolicy = focusPolicy,
+            FocusTimeoutMs = focusTimeoutMs,
+            AllowSamePid = allowSamePid,
+            EnsureFreshAfterFocus = ensureFreshAfterFocus,
+            HandoffGraceMs = handoffGraceMs,
+            HandoffReleaseKeys = handoffReleaseKeys,
+            Slices = slices
+        };
+
+        var plan = TimesliceEngine.ValidateAndCompile(preReq);
+
+        // 3. Resolve target HWND / PID / WindowBounds when targeting an application
+        IntPtr hwnd = IntPtr.Zero;
+        int resolvedPid = pid ?? 0;
+        Frame? windowBounds = currentSnapshot?.WindowBounds;
+
+        if (hasTargetApp)
+        {
+            var targetOverride = Volatile.Read(ref TimesliceEngine.TargetResolutionOverride);
+            if (targetOverride != null)
+            {
+                var resolved = targetOverride(app, pid);
+                hwnd = resolved.Hwnd;
+                resolvedPid = resolved.Pid;
+                windowBounds ??= resolved.WindowBounds;
+            }
+            else
+            {
+                var process = _automationService.ResolveApp(app, pid);
+                hwnd = GetProcessHwnd(process);
+                resolvedPid = process.Id;
+                if (windowBounds == null && hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(hwnd, out var rect))
+                {
+                    windowBounds = new Frame(
+                        rect.Left,
+                        rect.Top,
+                        Math.Max(0, rect.Right - rect.Left),
+                        Math.Max(0, rect.Bottom - rect.Top));
+                }
+            }
+        }
+
+        var execReq = new TimesliceExecutionRequest
+        {
+            App = app,
+            Pid = pid,
+            HasTargetApp = hasTargetApp,
+            TargetHwnd = hwnd,
+            TargetPid = resolvedPid,
+            WindowBounds = windowBounds,
+            SnapshotClientOnly = currentSnapshot?.ClientOnly == true,
+            Method = method,
+            CoordinateSpace = coordinateSpace,
+            SliceMs = sliceMs,
+            TapMs = tapMs,
+            TotalDeltaX = totalDeltaX,
+            TotalDeltaY = totalDeltaY,
+            FocusPolicy = focusPolicy,
+            FocusTimeoutMs = focusTimeoutMs,
+            AllowSamePid = allowSamePid,
+            EnsureFreshAfterFocus = ensureFreshAfterFocus,
+            HandoffGraceMs = handoffGraceMs,
+            HandoffReleaseKeys = handoffReleaseKeys,
+            Slices = slices
+        };
+
+        var batchResult = TimesliceEngine.ExecuteCompiled(execReq, plan, cancellationToken);
+        string summaryJson = JsonSerializer.Serialize(batchResult, JsonOptions);
+
+        if (!batchResult.Ok || skipSnapshot || !hasTargetApp)
+        {
+            return new ToolCallResult
+            {
+                Content = [new ContentItem { Type = "text", Text = summaryJson }],
+                IsError = !batchResult.Ok,
+                TimesliceResult = batchResult,
+                HttpStatusCode = batchResult.Ok ? 200 : 409
+            };
+        }
+
+        PrecisionTimer.WaitMs(12);
+        var refreshedSnap = _automationService.BuildSnapshot(app, clientOnly: currentSnapshot?.ClientOnly == true, pid: pid);
+        var snapOut = refreshedSnap.ToToolCallResult();
+        snapOut.Content.Insert(0, new ContentItem { Type = "text", Text = summaryJson });
+        snapOut.TimesliceResult = batchResult;
+        snapOut.HttpStatusCode = 200;
+        return snapOut;
+    }
+
+    private static List<TimesliceStep> ExtractTimesliceSteps(Dictionary<string, object?> args)
+    {
+        if (!args.TryGetValue("slices", out var rawSlices) || rawSlices == null)
+        {
+            throw new InvalidSliceBoundsException("Missing required argument: slices.");
+        }
+
+        if (!TryNormalizeObjectList(rawSlices, "slices", out var sliceDicts, out string? normErr))
+        {
+            throw new InvalidSliceBoundsException(normErr ?? "Invalid slices array.");
+        }
+
+        if (sliceDicts.Count < TimesliceEngine.MinSlices || sliceDicts.Count > TimesliceEngine.MaxSlices)
+        {
+            throw new InvalidSliceBoundsException(
+                $"slices must contain between {TimesliceEngine.MinSlices} and {TimesliceEngine.MaxSlices} items.");
+        }
+
+        var result = new List<TimesliceStep>(sliceDicts.Count);
+        for (int i = 0; i < sliceDicts.Count; i++)
+        {
+            var d = sliceDicts[i];
+            result.Add(new TimesliceStep
+            {
+                Hold = ExtractOptionalStringList(d, "hold", "hold"),
+                Tap = ExtractOptionalStringList(d, "tap", "tap"),
+                DeltaX = ReadOptionalFiniteDouble(d, "delta_x", "deltaX", $"slices[{i}].delta_x"),
+                DeltaY = ReadOptionalFiniteDouble(d, "delta_y", "deltaY", $"slices[{i}].delta_y"),
+                X = ReadOptionalFiniteDouble(d, "x", "x", $"slices[{i}].x"),
+                Y = ReadOptionalFiniteDouble(d, "y", "y", $"slices[{i}].y"),
+                WheelDelta = ReadOptionalFiniteDouble(d, "wheel_delta", "wheelDelta", $"slices[{i}].wheel_delta")
+                             ?? ReadOptionalFiniteDouble(d, "wheel_y", "wheelY", $"slices[{i}].wheel_y"),
+                HWheelDelta = ReadOptionalFiniteDouble(d, "hwheel_delta", "hwheelDelta", $"slices[{i}].hwheel_delta")
+                              ?? ReadOptionalFiniteDouble(d, "wheel_x", "wheelX", $"slices[{i}].wheel_x"),
+                DurationMs = ReadOptionalFiniteDouble(d, "duration_ms", "durationMs", $"slices[{i}].duration_ms"),
+                TapMs = ReadOptionalFiniteDouble(d, "tap_ms", "tapMs", $"slices[{i}].tap_ms")
+            });
+        }
+
+        return result;
+    }
+
+    private static List<string>? ExtractOptionalStringList(Dictionary<string, object?> args, string snakeKey, string camelKey)
+    {
+        object? raw = null;
+        if (!args.TryGetValue(snakeKey, out raw) || raw == null)
+        {
+            if (!string.Equals(snakeKey, camelKey, StringComparison.Ordinal))
+            {
+                args.TryGetValue(camelKey, out raw);
+            }
+        }
+
+        if (raw == null)
+        {
+            return null;
+        }
+
+        if (raw is string jsonStr)
+        {
+            string trimmed = jsonStr.Trim();
+            if (trimmed.StartsWith('['))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(trimmed);
+                    raw = JsonElementToObject(doc.RootElement);
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidKeyTokenException($"Invalid JSON array in '{snakeKey}': {ex.Message}");
+                }
+            }
+            else
+            {
+                return [trimmed];
+            }
+        }
+        else if (raw is JsonElement je)
+        {
+            raw = JsonElementToObject(je);
+        }
+
+        if (raw is not IEnumerable<object?> enumerable)
+        {
+            throw new InvalidKeyTokenException($"'{snakeKey}' must be an array of strings.");
+        }
+
+        var list = new List<string>();
+        foreach (var item in enumerable)
+        {
+            if (item == null)
+            {
+                throw new InvalidKeyTokenException($"'{snakeKey}' cannot contain null elements.");
+            }
+            list.Add(item.ToString() ?? string.Empty);
+        }
+
+        return list;
+    }
+
+    private static double ReadRequiredOrDefaultFiniteDouble(
+        Dictionary<string, object?> args,
+        string snakeKey,
+        string camelKey,
+        double defaultValue) =>
+        ReadOptionalFiniteDouble(args, snakeKey, camelKey) ?? defaultValue;
+
+    private static double? ReadOptionalFiniteDouble(
+        Dictionary<string, object?> args,
+        string snakeKey,
+        string camelKey,
+        string? labelOverride = null)
+    {
+        object? raw = null;
+        if (!args.TryGetValue(snakeKey, out raw) || raw == null)
+        {
+            if (!string.Equals(snakeKey, camelKey, StringComparison.Ordinal))
+            {
+                args.TryGetValue(camelKey, out raw);
+            }
+        }
+
+        if (raw == null)
+        {
+            return null;
+        }
+
+        if (TryConvertToDouble(raw, out double d) && double.IsFinite(d))
+        {
+            return d;
+        }
+
+        throw new InvalidSliceBoundsException($"'{labelOverride ?? snakeKey}' must be a finite number.");
+    }
+
+    private static int? ReadOptionalStrictInt(Dictionary<string, object?> args, string snakeKey, string camelKey)
+    {
+        object? raw = null;
+        if (!args.TryGetValue(snakeKey, out raw) || raw == null)
+        {
+            if (!string.Equals(snakeKey, camelKey, StringComparison.Ordinal))
+            {
+                args.TryGetValue(camelKey, out raw);
+            }
+        }
+
+        if (raw == null)
+        {
+            return null;
+        }
+
+        if (raw is int i) return i;
+        if (raw is long l && l >= int.MinValue && l <= int.MaxValue) return (int)l;
+        if (raw is double d && double.IsFinite(d) && Math.Abs(d - Math.Round(d)) < 1e-9 && d >= int.MinValue && d <= int.MaxValue)
+        {
+            return (int)Math.Round(d);
+        }
+        if (int.TryParse(raw.ToString(), out int parsed))
+        {
+            return parsed;
+        }
+
+        throw new InvalidSliceBoundsException($"'{snakeKey}' must be an integer.");
     }
 
     private ToolCallResult WaitFor(Dictionary<string, object?> args)
@@ -1780,6 +2411,7 @@ public sealed class ToolHandlers
 
         string? display = GetOptionalString(args, "display");
         string? coordinateSpace = GetOptionalCoordinateSpace(args);
+        bool ensureFreshAfterFocus = GetOptionalBool(args, "ensure_fresh_after_focus") ?? GetOptionalBool(args, "ensureFreshAfterFocus") ?? false;
 
         if (!TryExtractProbeSpecs(args, out var points, out var regions, out string? specErr))
         {
@@ -1793,7 +2425,9 @@ public sealed class ToolHandlers
             display,
             coordinateSpace,
             points,
-            regions);
+            regions,
+            fastNonBlocking: false,
+            ensureFreshAfterFocus: ensureFreshAfterFocus);
 
         string json = JsonSerializer.Serialize(result, JsonOptions);
         return ToolCallResult.TextResult(json, isError: false);
@@ -2087,6 +2721,7 @@ public sealed class ToolHandlers
             "move-mouse" => "move_mouse",
             "press-key" => "press_key",
             "batch" or "batch-actions" => "batch_actions",
+            "timeslices" or "execute-timeslices" => "execute_timeslices",
             "release-inputs" => "release_inputs",
             var t => t
         };
@@ -2263,6 +2898,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult SetValueLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("set_value");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -2294,6 +2930,7 @@ public sealed class ToolHandlers
             return ToolCallResult.TextResult($"No app state is available for {targetLabel}. Run get_app_state before action tools.", isError: true);
         }
 
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         InputInjector.SetValue(uiaElement, value, idx);
 
         return FinalizeAction(app, pid, targetLabel, skipSnapshot, "set_value", currentSnapshot?.ClientOnly == true);
@@ -2301,6 +2938,7 @@ public sealed class ToolHandlers
 
     internal ToolCallResult SelectTextLocked(Dictionary<string, object?> args)
     {
+        PanicBrake.EnsureArmedOnActionEntry("select_text");
         if (!TryResolveAppOrPid(args, out string? app, out int? pid, out string targetLabel, out string? targetErr))
         {
             return ToolCallResult.TextResult(targetErr!, isError: true);
@@ -2343,6 +2981,7 @@ public sealed class ToolHandlers
 
         IntPtr hwnd = GetProcessHwnd(process);
 
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
         InputInjector.SelectText(uiaElement, hwnd, record, text, prefix, suffix, selectionMode, idx);
         return FinalizeAction(app, pid, targetLabel, skipSnapshot, "select_text", currentSnapshot?.ClientOnly == true);
     }
@@ -2371,6 +3010,12 @@ public sealed class ToolHandlers
         string? text = GetOptionalString(args, "text", trim: false);
         string? imageBase64 = GetOptionalString(args, "image_base64") ?? GetOptionalString(args, "imageBase64");
         bool paste = GetOptionalBool(args, "paste") ?? false;
+        if (paste)
+        {
+            PanicBrake.EnsureArmedOnActionEntry("set_clipboard");
+            PanicBrake.EnsureNotReservedPanicChord([PanicBrake.VK_CONTROL, 0x56]);
+            _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+        }
 
         var result = ClipboardService.SetClipboard(text, imageBase64, paste);
         string json = JsonSerializer.Serialize(result, JsonOptions);
@@ -2401,8 +3046,9 @@ public sealed class ToolHandlers
         double? y = GetOptionalDouble(args, "y");
         double? width = GetOptionalDouble(args, "width");
         double? height = GetOptionalDouble(args, "height");
+        bool ensureFreshAfterFocus = GetOptionalBool(args, "ensure_fresh_after_focus") ?? GetOptionalBool(args, "ensureFreshAfterFocus") ?? false;
 
-        var result = WindowManager.ManageWindow(app, pid, action, x, y, width, height);
+        var result = WindowManager.ManageWindow(app, pid, action, x, y, width, height, ensureFreshAfterFocus: ensureFreshAfterFocus);
         string json = JsonSerializer.Serialize(result, JsonOptions);
         return ToolCallResult.TextResult(json, isError: false);
     }
@@ -2416,6 +3062,7 @@ public sealed class ToolHandlers
         double? regionHeight = GetOptionalDouble(args, "height");
         string? format = GetOptionalString(args, "format");
         int? maxDimension = GetOptionalInt(args, "max_dimension") ?? GetOptionalInt(args, "maxDimension");
+        bool ensureFreshAfterFocus = GetOptionalBool(args, "ensure_fresh_after_focus") ?? GetOptionalBool(args, "ensureFreshAfterFocus") ?? false;
 
         var snapshot = ScreenCapture.CaptureScreen(
             display,
@@ -2424,7 +3071,8 @@ public sealed class ToolHandlers
             regionWidth,
             regionHeight,
             format,
-            maxDimension);
+            maxDimension,
+            ensureFreshAfterFocus: ensureFreshAfterFocus);
 
         string json = JsonSerializer.Serialize(snapshot, JsonOptions);
 
@@ -2511,6 +3159,9 @@ public sealed class ToolHandlers
 
     private static Dictionary<string, object?> BoundedIntegerProperty(string description, int minimum, int maximum) =>
         new() { ["type"] = "integer", ["minimum"] = minimum, ["maximum"] = maximum, ["description"] = description };
+
+    private static Dictionary<string, object?> BoundedNumberProperty(string description, double minimum, double maximum) =>
+        new() { ["type"] = "number", ["minimum"] = minimum, ["maximum"] = maximum, ["description"] = description };
 
     private static Dictionary<string, object?> EnumStringProperty(string description, List<string> values) =>
         new() { ["type"] = "string", ["enum"] = values, ["description"] = description };

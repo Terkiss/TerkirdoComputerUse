@@ -3,17 +3,17 @@ using System.Buffers;
 namespace TerkirdoComputer.Windows;
 
 /// <summary>
-/// Dedicated high-capacity byte-array pool (up to 36 MiB per buffer, covering 4K 3840x2160 BGRA32 + headers)
+/// Dedicated high-capacity byte-array pool (up to 64 MiB exact power-of-two bucket ceiling, covering 4K/5K BGRA32 + headers)
 /// to avoid .NET ArrayPool&lt;byte&gt;.Shared's 1 MiB bucket ceiling and eliminate Large Object Heap (LOH) churn
-/// at 60-120 FPS.
+/// at 60-240 FPS without power-of-two bucket drop leaks.
 /// </summary>
 public static class FramePool
 {
-    public const int MaxPooledFrameBytes = 36 * 1024 * 1024; // 36 MiB (> 3840 * 2160 * 4 = 33,177,600 B)
+    public const int MaxPooledFrameBytes = 64 * 1024 * 1024; // 64 MiB exact power-of-two ceiling (> 3840 * 2160 * 4 = 33,177,600 B)
 
     private static readonly ArrayPool<byte> Pool = ArrayPool<byte>.Create(
         maxArrayLength: MaxPooledFrameBytes,
-        maxArraysPerBucket: 4);
+        maxArraysPerBucket: 2);
 
     public static byte[] Rent(int minimumLength)
     {

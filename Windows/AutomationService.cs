@@ -152,31 +152,78 @@ public sealed class AutomationService : IDisposable
         _automation.Dispose();
     }
 
-    public string ListApps()
+    public List<RunningAppItem> ListAppItems()
     {
-        var processes = Process.GetProcesses()
-            .Where(p => p.MainWindowHandle != IntPtr.Zero)
-            .OrderBy(p => p.ProcessName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(p => p.Id);
-
-        var lines = new List<string>();
-        foreach (var proc in processes)
+        var items = new List<RunningAppItem>();
+        foreach (var proc in Process.GetProcesses())
         {
-            string title = proc.MainWindowTitle;
-            if (string.IsNullOrWhiteSpace(title))
+            try
             {
-                title = "untitled";
+                IntPtr hwnd = proc.MainWindowHandle;
+                if (hwnd == IntPtr.Zero)
+                {
+                    continue;
+                }
+
+                int pid = proc.Id;
+                string processName = proc.ProcessName;
+                string title = proc.MainWindowTitle;
+                if (string.IsNullOrWhiteSpace(title))
+                {
+                    IntPtr targetHwnd = WindowManager.GetTargetHwnd(proc);
+                    if (targetHwnd != IntPtr.Zero)
+                    {
+                        hwnd = targetHwnd;
+                        var sb = new System.Text.StringBuilder(256);
+                        if (NativeMethods.GetWindowText(targetHwnd, sb, sb.Capacity) > 0)
+                        {
+                            title = sb.ToString();
+                        }
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(title))
+                {
+                    title = "untitled";
+                }
+
+                items.Add(new RunningAppItem
+                {
+                    Pid = pid,
+                    Target = $"pid:{pid}",
+                    ProcessName = processName,
+                    WindowTitle = title,
+                    Hwnd = $"0x{hwnd.ToInt64():X}"
+                });
             }
-            lines.Add($"{proc.ProcessName} -- {proc.ProcessName} [running, pid={proc.Id}, window={title}]");
+            catch
+            {
+                // Process exited or became inaccessible during enumeration
+            }
+            finally
+            {
+                try { proc.Dispose(); } catch { }
+            }
         }
 
-        if (lines.Count == 0)
+        return items
+            .OrderBy(i => i.ProcessName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(i => i.Pid)
+            .ToList();
+    }
+
+    public static string FormatAppListText(IReadOnlyList<RunningAppItem> items)
+    {
+        if (items.Count == 0)
         {
             return "No running top-level apps are visible to this Windows runtime.";
         }
 
-        return string.Join("\n", lines);
+        return string.Join(
+            "\n",
+            items.Select(i => $"{i.ProcessName} -- {i.ProcessName} [running, pid={i.Pid}, window={i.WindowTitle}]"));
     }
+
+    public string ListApps() => FormatAppListText(ListAppItems());
 
     public Process ResolveApp(string? query, int? pid = null)
     {

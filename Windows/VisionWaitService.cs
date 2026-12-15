@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Globalization;
 using TerkirdoComputer.Core;
 using TerkirdoComputer.Rest;
@@ -19,14 +21,18 @@ public sealed class VisionWaitReactionSpec
 
 /// <summary>
 /// Pillar 1 (v2.0.0 — Tool #23 wait_for / POST /api/vision/wait):
-/// Synchronous high-frequency (up to 240Hz, default 120Hz) low-level pixel/hash/centroid signal reflex engine.
-/// Polls strictly OUTSIDE ActionLock (bounded to 4 concurrent waiters) and acquires ActionLock ONLY for the
-/// sub-2ms in-process on_match hardware/message reaction via *Locked handlers.
+/// Synchronous high-frequency (up to 240Hz, default 120Hz) zero-allocation pixel/hash/centroid signal reflex engine.
+/// Polls strictly OUTSIDE ActionLock via <see cref="DxgiFrameLease"/> + <see cref="CompiledProbePlan"/> + <c>Option 2A</c>
+/// <see cref="StaticFrameKey"/> short-circuiting, materializing <see cref="VisionProbeResult"/> once inside the terminal
+/// lease scope strictly prior to <c>reactStartTicks</c>.
 /// </summary>
 public static class VisionWaitService
 {
     public const int MaxConcurrentWaiters = 4;
     private static readonly SemaphoreSlim WaitConcurrencyGate = new(MaxConcurrentWaiters, MaxConcurrentWaiters);
+
+    [ThreadStatic]
+    internal static long ThreadStaticShortCircuitCount;
 
     public static VisionWaitResult WaitSync(
         AutomationService automationService,
@@ -103,23 +109,29 @@ public static class VisionWaitService
             throw new ArgumentException("consecutive_hits must be between 1 and 10.");
         }
 
-        ValidateWaitPredicates(points, regions, out string?[] normalizedChangedHashes, out bool[] isInitialHashBaseline);
+        ValidateWaitPredicates(points, regions, out ulong[] parsedChangedHashes, out _);
 
         if (onMatch != null)
         {
             ValidateReactionSpec(onMatch);
         }
 
-        // Validate target app/strict PID up front so missing PID returns 404 immediately before polling
+        // Validate target app/strict PID and coordinate_space up front BEFORE WaitConcurrencyGate (404 / 400 precedence)
         bool hasTargetApp = !string.IsNullOrWhiteSpace(app) || pid.HasValue;
+        Process? resolvedProcess = null;
+        string normSpace;
         if (hasTargetApp)
         {
-            _ = automationService.ResolveApp(app, pid);
-            _ = WindowManager.NormalizeCoordinateSpace(coordinateSpace, hasTargetApp: true);
+            resolvedProcess = automationService.ResolveApp(app, pid);
+            var currentSnapshot = automationService.GetCurrentSnapshot(app, pid);
+            normSpace = WindowManager.NormalizeCoordinateSpace(
+                coordinateSpace,
+                hasTargetApp: true,
+                snapshotClientOnly: currentSnapshot?.ClientOnly == true);
         }
         else
         {
-            string normSpace = WindowManager.NormalizeCoordinateSpace(coordinateSpace, hasTargetApp: false);
+            normSpace = WindowManager.NormalizeCoordinateSpace(coordinateSpace, hasTargetApp: false);
             if (normSpace != "screen")
             {
                 throw new ArgumentException($"coordinate_space '{normSpace}' requires a target application ('app' or 'pid').");
@@ -134,57 +146,88 @@ public static class VisionWaitService
 
         try
         {
+            NativeMethods.EnsurePerMonitorDpiAwareness();
+
+            // Execute ScreenProbe.CompileSpecs and display validation immediately inside try AFTER WaitConcurrencyGate
+            // so 5th-waiter saturation returns HTTP 429 before detailed spec/display checks.
+            CompiledProbePlan plan = ScreenProbe.CompileSpecs(points, regions);
+            string targetDisplay = string.IsNullOrWhiteSpace(display) ? "1" : display.Trim();
+            if (!hasTargetApp && !string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                ScreenCapture.ResolveScreenCaptureRect(
+                    targetDisplay,
+                    plan.BboxOriginX,
+                    plan.BboxOriginY,
+                    plan.BboxWidth,
+                    plan.BboxHeight,
+                    out _,
+                    out _,
+                    out _,
+                    out _,
+                    out _,
+                    out _,
+                    out _);
+            }
+
             double intervalMs = 1000.0 / effectivePollHz;
             double ticksPerMs = Stopwatch.Frequency / 1000.0;
             long startTicks = Stopwatch.GetTimestamp();
             long deadlineTicks = startTicks + (long)Math.Round(effectiveTimeoutMs * ticksPerMs);
 
-            string?[] baselineHashes = new string?[regions.Count];
-            for (int i = 0; i < regions.Count; i++)
+            ulong[] baselineHashes = plan.Regions.Length > 0 ? new ulong[plan.Regions.Length] : [];
+            for (int i = 0; i < baselineHashes.Length; i++)
             {
-                baselineHashes[i] = normalizedChangedHashes[i];
+                baselineHashes[i] = parsedChangedHashes[i];
             }
 
+            bool[] regionMatchedFlags = plan.Regions.Length > 0 ? new bool[plan.Regions.Length] : [];
+            bool matchAny = normMatchMode == "any";
+
+            IntPtr cachedHwnd = IntPtr.Zero;
+            if (resolvedProcess != null)
+            {
+                cachedHwnd = WindowManager.GetTargetHwnd(resolvedProcess);
+                if (cachedHwnd == IntPtr.Zero)
+                {
+                    cachedHwnd = resolvedProcess.MainWindowHandle;
+                }
+            }
+
+            StaticFrameKey lastStaticKey = default;
+            bool lastPollMatched = false;
             int pollsExecuted = 0;
             int streak = 0;
             bool matched = false;
             VisionProbeResult? lastProbe = null;
-            bool[] regionMatchedFlags = regions.Count > 0 ? new bool[regions.Count] : [];
 
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                lastProbe = ScreenProbe.Probe(
+                bool isTerminal = ExecutePollTick(
                     automationService,
                     app,
                     pid,
-                    display,
-                    coordinateSpace,
-                    points,
-                    regions,
-                    fastNonBlocking: true);
-                pollsExecuted++;
-
-                bool pollMatched = EvaluatePollMatch(
-                    lastProbe,
-                    points,
-                    regions,
-                    isInitialHashBaseline,
+                    hasTargetApp,
+                    ref resolvedProcess,
+                    ref cachedHwnd,
+                    targetDisplay,
+                    normSpace,
+                    plan,
+                    matchAny,
+                    effectiveConsecutive,
+                    deadlineTicks,
+                    ticksPerMs,
                     baselineHashes,
-                    pollsExecuted == 1,
-                    normMatchMode,
-                    regionMatchedFlags);
+                    regionMatchedFlags,
+                    ref lastStaticKey,
+                    ref lastPollMatched,
+                    ref pollsExecuted,
+                    ref streak,
+                    out matched,
+                    out lastProbe);
 
-                streak = pollMatched ? streak + 1 : 0;
-                if (streak >= effectiveConsecutive)
-                {
-                    matched = true;
-                    break;
-                }
-
-                long nowTicks = Stopwatch.GetTimestamp();
-                if (nowTicks >= deadlineTicks)
+                if (isTerminal)
                 {
                     break;
                 }
@@ -199,7 +242,7 @@ public static class VisionWaitService
             }
 
             double totalElapsedMs = Math.Round((Stopwatch.GetTimestamp() - startTicks) / ticksPerMs, 3);
-            string resolvedSpace = lastProbe?.CoordinateSpace ?? "screen";
+            string resolvedSpace = lastProbe?.CoordinateSpace ?? normSpace;
 
             if (!matched)
             {
@@ -242,7 +285,7 @@ public static class VisionWaitService
                     long reactStartTicks = Stopwatch.GetTimestamp();
                     var reactRes = await ActionLock.ExecuteAsync(
                         () => lockedReactionDispatcher(onMatch.ActionType, reactionArgs),
-                        timeoutMs: 10_000,
+                        timeoutMs: 35_000,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
 
                     reactionLatencyMs = Math.Round((Stopwatch.GetTimestamp() - reactStartTicks) / ticksPerMs, 3);
@@ -279,10 +322,409 @@ public static class VisionWaitService
         }
     }
 
+    /// <summary>
+    /// Synchronous per-tick scope owning stack-only <see cref="DxgiFrameLease"/> (never crosses <c>await</c>).
+    /// Materializes <paramref name="terminalProbe"/> once inside <c>using (lease)</c> when <c>matchedNow || timedOutNow</c>.
+    /// </summary>
+    private static unsafe bool ExecutePollTick(
+        AutomationService automationService,
+        string? app,
+        int? pid,
+        bool hasTargetApp,
+        ref Process? resolvedProcess,
+        ref IntPtr cachedHwnd,
+        string targetDisplay,
+        string normSpace,
+        CompiledProbePlan plan,
+        bool matchAny,
+        int effectiveConsecutive,
+        long deadlineTicks,
+        double ticksPerMs,
+        ulong[] baselineHashes,
+        bool[] regionMatchedFlags,
+        ref StaticFrameKey lastStaticKey,
+        ref bool lastPollMatched,
+        ref int pollsExecuted,
+        ref int streak,
+        out bool matchedNow,
+        out VisionProbeResult? terminalProbe)
+    {
+        long pollStartTicks = Stopwatch.GetTimestamp();
+        int minX = plan.BboxOriginX;
+        int minY = plan.BboxOriginY;
+        int bboxW = plan.BboxWidth;
+        int bboxH = plan.BboxHeight;
+
+        DxgiFrameLease lease = default;
+        int screenX = minX;
+        int screenY = minY;
+        NativeMethods.RECT clientRect = default;
+
+        if (hasTargetApp)
+        {
+            if (cachedHwnd == IntPtr.Zero ||
+                !NativeMethods.IsWindow(cachedHwnd) ||
+                NativeMethods.IsIconic(cachedHwnd) ||
+                !NativeMethods.IsWindowVisible(cachedHwnd))
+            {
+                resolvedProcess = automationService.ResolveApp(app, pid);
+                cachedHwnd = WindowManager.GetTargetHwnd(resolvedProcess);
+                if (cachedHwnd == IntPtr.Zero)
+                {
+                    cachedHwnd = resolvedProcess.MainWindowHandle;
+                }
+            }
+
+            if (normSpace == "client")
+            {
+                if (!NativeMethods.TryGetClientScreenRect(cachedHwnd, out clientRect))
+                {
+                    throw new InvalidOperationException("Target window client area is unavailable (window may be minimized or closed).");
+                }
+
+                _ = ScreenCapture.TryAcquireWindowRegionLease(
+                    cachedHwnd,
+                    clientOnly: true,
+                    minX,
+                    minY,
+                    bboxW,
+                    bboxH,
+                    fastNonBlocking: true,
+                    out lease,
+                    out screenX,
+                    out screenY);
+            }
+            else if (normSpace == "window")
+            {
+                _ = ScreenCapture.TryAcquireWindowRegionLease(
+                    cachedHwnd,
+                    clientOnly: false,
+                    minX,
+                    minY,
+                    bboxW,
+                    bboxH,
+                    fastNonBlocking: true,
+                    out lease,
+                    out screenX,
+                    out screenY);
+            }
+            else
+            {
+                _ = DxgiCapture.TryAcquireRegionLease(minX, minY, bboxW, bboxH, IntPtr.Zero, 0u, out lease);
+            }
+        }
+        else
+        {
+            if (string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                _ = DxgiCapture.TryAcquireRegionLease(minX, minY, bboxW, bboxH, IntPtr.Zero, 0u, out lease);
+            }
+            else
+            {
+                _ = ScreenCapture.TryAcquireScreenRegionLease(
+                    targetDisplay,
+                    minX,
+                    minY,
+                    bboxW,
+                    bboxH,
+                    fastNonBlocking: true,
+                    out lease,
+                    out screenX,
+                    out screenY);
+            }
+        }
+
+        if (lease.IsValid)
+        {
+            using (lease)
+            {
+                return EvaluateLeasePollCore(
+                    in lease,
+                    screenX,
+                    screenY,
+                    normSpace,
+                    plan,
+                    matchAny,
+                    effectiveConsecutive,
+                    deadlineTicks,
+                    pollStartTicks,
+                    ticksPerMs,
+                    baselineHashes,
+                    regionMatchedFlags,
+                    ref lastStaticKey,
+                    ref lastPollMatched,
+                    ref pollsExecuted,
+                    ref streak,
+                    out matchedNow,
+                    out terminalProbe);
+            }
+        }
+
+        // Fallback GDI / PrintWindow path: reset StaticFrameKey so non-DXGI captures never skip via FrameGeneration
+        lastStaticKey = default;
+        Bitmap? capturedBitmap = null;
+
+        if (hasTargetApp)
+        {
+            var windowBounds = resolvedProcess != null ? automationService.GetWindowBounds(resolvedProcess, null, cachedHwnd) : null;
+            if (normSpace == "client")
+            {
+                capturedBitmap = ScreenCapture.CaptureWindowRawBitmap(
+                    windowBounds,
+                    cachedHwnd,
+                    minX,
+                    minY,
+                    bboxW,
+                    bboxH,
+                    clientOnly: true,
+                    fastNonBlocking: true);
+
+                capturedBitmap ??= ScreenCapture.CaptureAbsoluteScreenRectBitmap(
+                    clientRect.Left + minX,
+                    clientRect.Top + minY,
+                    bboxW,
+                    bboxH,
+                    fastNonBlocking: true);
+            }
+            else if (normSpace == "window")
+            {
+                capturedBitmap = ScreenCapture.CaptureWindowRawBitmap(
+                    windowBounds,
+                    cachedHwnd,
+                    minX,
+                    minY,
+                    bboxW,
+                    bboxH,
+                    clientOnly: false,
+                    fastNonBlocking: true);
+
+                if (capturedBitmap == null && windowBounds != null)
+                {
+                    capturedBitmap = ScreenCapture.CaptureAbsoluteScreenRectBitmap(
+                        (int)Math.Round(windowBounds.X) + minX,
+                        (int)Math.Round(windowBounds.Y) + minY,
+                        bboxW,
+                        bboxH,
+                        fastNonBlocking: true);
+                }
+            }
+            else
+            {
+                capturedBitmap = ScreenCapture.CaptureAbsoluteScreenRectBitmap(minX, minY, bboxW, bboxH, fastNonBlocking: true);
+            }
+        }
+        else
+        {
+            if (string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                capturedBitmap = ScreenCapture.CaptureAbsoluteScreenRectBitmap(minX, minY, bboxW, bboxH, fastNonBlocking: true);
+            }
+            else
+            {
+                capturedBitmap = ScreenCapture.CaptureScreenRegionBitmap(targetDisplay, minX, minY, bboxW, bboxH, fastNonBlocking: true);
+            }
+        }
+
+        if (capturedBitmap == null)
+        {
+            throw new InvalidOperationException("Unable to capture target surface for probe_screen (window may be minimized or unavailable).");
+        }
+
+        using (capturedBitmap)
+        {
+            int bmpW = capturedBitmap.Width;
+            int bmpH = capturedBitmap.Height;
+            var lockRect = new Rectangle(0, 0, bmpW, bmpH);
+            var data = capturedBitmap.LockBits(lockRect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                bool isFirstPoll = pollsExecuted == 0;
+                bool pollMatched = ScreenProbe.EvaluateWaitPollPointer(
+                    data.Scan0,
+                    bmpW,
+                    bmpH,
+                    data.Stride,
+                    plan,
+                    isFirstPoll,
+                    matchAny,
+                    baselineHashes,
+                    regionMatchedFlags);
+
+                pollsExecuted++;
+                lastPollMatched = pollMatched;
+                streak = pollMatched ? streak + 1 : 0;
+
+                matchedNow = streak >= effectiveConsecutive;
+                bool timedOutNow = !matchedNow && Stopwatch.GetTimestamp() >= deadlineTicks;
+                if (matchedNow || timedOutNow)
+                {
+                    double pollElapsedMs = (Stopwatch.GetTimestamp() - pollStartTicks) / ticksPerMs;
+                    terminalProbe = ScreenProbe.MaterializeProbeResultFromPointer(
+                        data.Scan0,
+                        bmpW,
+                        bmpH,
+                        data.Stride,
+                        plan,
+                        normSpace,
+                        pollElapsedMs);
+                    return true;
+                }
+
+                terminalProbe = null;
+                return false;
+            }
+            finally
+            {
+                capturedBitmap.UnlockBits(data);
+            }
+        }
+    }
+
+    internal static bool EvaluateLeasePollCore(
+        scoped in DxgiFrameLease lease,
+        int screenX,
+        int screenY,
+        string normSpace,
+        CompiledProbePlan plan,
+        bool matchAny,
+        int effectiveConsecutive,
+        long deadlineTicks,
+        long pollStartTicks,
+        double ticksPerMs,
+        ulong[] baselineHashes,
+        bool[] regionMatchedFlags,
+        ref StaticFrameKey lastStaticKey,
+        ref bool lastPollMatched,
+        ref int pollsExecuted,
+        ref int streak,
+        out bool matchedNow,
+        out VisionProbeResult? terminalProbe)
+    {
+        var currentKey = new StaticFrameKey(
+            lease.MonitorKey,
+            lease.FrameGeneration,
+            screenX,
+            screenY,
+            lease.RoiWidth,
+            lease.RoiHeight,
+            normSpace);
+
+        // Option 2A Static-Frame Short-Circuit: 0 pixel reads, 0 FNV-1a ops, 0 B heap alloc
+        if (pollsExecuted >= 1 &&
+            currentKey.FrameGeneration != 0 &&
+            currentKey == lastStaticKey)
+        {
+            ThreadStaticShortCircuitCount++;
+            pollsExecuted++;
+            streak = lastPollMatched ? streak + 1 : 0;
+        }
+        else
+        {
+            bool isFirstPoll = pollsExecuted == 0;
+            bool pollMatched = ScreenProbe.EvaluateWaitPollPointer(
+                lease.RoiPtr,
+                lease.RoiWidth,
+                lease.RoiHeight,
+                lease.Stride,
+                plan,
+                isFirstPoll,
+                matchAny,
+                baselineHashes,
+                regionMatchedFlags);
+            GC.KeepAlive(lease.Buffer);
+
+            pollsExecuted++;
+            lastStaticKey = currentKey;
+            lastPollMatched = pollMatched;
+            streak = pollMatched ? streak + 1 : 0;
+        }
+
+        matchedNow = streak >= effectiveConsecutive;
+        bool timedOutNow = !matchedNow && Stopwatch.GetTimestamp() >= deadlineTicks;
+        if (matchedNow || timedOutNow)
+        {
+            double pollElapsedMs = (Stopwatch.GetTimestamp() - pollStartTicks) / ticksPerMs;
+            terminalProbe = ScreenProbe.MaterializeProbeResultFromPointer(
+                lease.RoiPtr,
+                lease.RoiWidth,
+                lease.RoiHeight,
+                lease.Stride,
+                plan,
+                normSpace,
+                pollElapsedMs);
+            GC.KeepAlive(lease.Buffer);
+            return true;
+        }
+
+        terminalProbe = null;
+        return false;
+    }
+
+    internal static bool ExecuteSlotRingPollTickForTest(
+        DxgiFrameSlotRing ring,
+        object syncLock,
+        int roiX,
+        int roiY,
+        int roiWidth,
+        int roiHeight,
+        int screenX,
+        int screenY,
+        string normSpace,
+        CompiledProbePlan plan,
+        bool matchAny,
+        int effectiveConsecutive,
+        long deadlineTicks,
+        ulong[] baselineHashes,
+        bool[] regionMatchedFlags,
+        ref StaticFrameKey lastStaticKey,
+        ref bool lastPollMatched,
+        ref int pollsExecuted,
+        ref int streak,
+        out bool matchedNow,
+        out VisionProbeResult? terminalProbe)
+    {
+        long pollStartTicks = Stopwatch.GetTimestamp();
+        double ticksPerMs = Stopwatch.Frequency / 1000.0;
+
+        DxgiFrameLease lease;
+        lock (syncLock)
+        {
+            if (!ring.TryAcquireLeaseLocked(roiX, roiY, roiWidth, roiHeight, out lease))
+            {
+                matchedNow = false;
+                terminalProbe = null;
+                return false;
+            }
+        }
+
+        using (lease)
+        {
+            return EvaluateLeasePollCore(
+                in lease,
+                screenX,
+                screenY,
+                normSpace,
+                plan,
+                matchAny,
+                effectiveConsecutive,
+                deadlineTicks,
+                pollStartTicks,
+                ticksPerMs,
+                baselineHashes,
+                regionMatchedFlags,
+                ref lastStaticKey,
+                ref lastPollMatched,
+                ref pollsExecuted,
+                ref streak,
+                out matchedNow,
+                out terminalProbe);
+        }
+    }
+
     private static void ValidateWaitPredicates(
         IReadOnlyList<PointProbeSpec> points,
         IReadOnlyList<RegionProbeSpec> regions,
-        out string?[] normalizedChangedHashes,
+        out ulong[] parsedChangedHashes,
         out bool[] isInitialHashBaseline)
     {
         int pCount = points?.Count ?? 0;
@@ -313,8 +755,8 @@ public static class VisionWaitService
             _ = ScreenProbe.ParseHexColor(pt.ExpectedHex, $"points[{i}].expected_hex");
         }
 
-        normalizedChangedHashes = new string?[rCount];
-        isInitialHashBaseline = new bool[rCount];
+        parsedChangedHashes = rCount > 0 ? new ulong[rCount] : [];
+        isInitialHashBaseline = rCount > 0 ? new bool[rCount] : [];
 
         for (int i = 0; i < rCount; i++)
         {
@@ -357,7 +799,7 @@ public static class VisionWaitService
                     {
                         throw new ArgumentException($"Invalid changed_from_hash '{reg.ChangedFromHash}' on regions[{i}]. Expected 'initial' or 64-bit hex '0x...'.");
                     }
-                    normalizedChangedHashes[i] = $"0x{parsedHash:x16}";
+                    parsedChangedHashes[i] = parsedHash;
                 }
             }
 
@@ -376,10 +818,10 @@ public static class VisionWaitService
             throw new ArgumentException("Nested 'wait_for' inside on_match is forbidden.");
         }
 
-        if (spec.ActionType is not ("click" or "move_mouse" or "press_key" or "drag" or "scroll" or "batch_actions" or "release_inputs"))
+        if (spec.ActionType is not ("click" or "move_mouse" or "press_key" or "drag" or "scroll" or "batch_actions" or "release_inputs" or "execute_timeslices"))
         {
             throw new ArgumentException(
-                $"Unsupported on_match action '{spec.ActionType}'. Valid options: click, move_mouse, press_key, drag, scroll, batch_actions, release_inputs.");
+                $"Unsupported on_match action '{spec.ActionType}'. Valid options: click, move_mouse, press_key, drag, scroll, batch_actions, release_inputs, execute_timeslices.");
         }
 
         if (!double.IsFinite(spec.OffsetX) || !double.IsFinite(spec.OffsetY))
@@ -391,76 +833,6 @@ public static class VisionWaitService
         {
             _ = HumanizedPhysics.ResolveProfile(rawHum);
         }
-    }
-
-    private static bool EvaluatePollMatch(
-        VisionProbeResult probe,
-        IReadOnlyList<PointProbeSpec> points,
-        IReadOnlyList<RegionProbeSpec> regions,
-        bool[] isInitialHashBaseline,
-        string?[] baselineHashes,
-        bool isFirstPoll,
-        string normMatchMode,
-        bool[] regionMatchedFlags)
-    {
-        bool anyTrue = false;
-        bool allTrue = true;
-
-        for (int i = 0; i < points.Count; i++)
-        {
-            bool ptMatch = i < probe.Points.Count && probe.Points[i].Matched == true;
-            if (ptMatch) anyTrue = true;
-            else allTrue = false;
-        }
-
-        for (int i = 0; i < regions.Count; i++)
-        {
-            var spec = regions[i];
-            var res = probe.Regions[i];
-            bool regMatch = true;
-
-            if (isInitialHashBaseline[i])
-            {
-                if (isFirstPoll)
-                {
-                    baselineHashes[i] = res.Fnv1aHash;
-                    regMatch = false;
-                }
-                else
-                {
-                    regMatch &= !string.Equals(res.Fnv1aHash, baselineHashes[i], StringComparison.OrdinalIgnoreCase);
-                }
-            }
-            else if (baselineHashes[i] != null)
-            {
-                regMatch &= !string.Equals(res.Fnv1aHash, baselineHashes[i], StringComparison.OrdinalIgnoreCase);
-            }
-
-            if (!string.IsNullOrWhiteSpace(spec.TargetHex))
-            {
-                int count = res.MatchCount ?? 0;
-                double ratio = res.MatchRatio ?? 0.0;
-
-                if (spec.MinMatchCount.HasValue)
-                {
-                    regMatch &= count >= spec.MinMatchCount.Value;
-                }
-                if (spec.MinMatchRatio.HasValue)
-                {
-                    regMatch &= ratio >= spec.MinMatchRatio.Value;
-                }
-                if (!spec.MinMatchCount.HasValue && !spec.MinMatchRatio.HasValue)
-                {
-                    regMatch &= count >= 1;
-                }
-            }
-
-            regionMatchedFlags[i] = regMatch;
-            if (regMatch) anyTrue = true;
-            else allTrue = false;
-        }
-
-        return normMatchMode == "any" ? anyTrue : allTrue;
     }
 
     private static (double? CentroidX, double? CentroidY) ResolveMatchedCentroid(

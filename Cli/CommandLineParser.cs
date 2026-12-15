@@ -10,7 +10,7 @@ namespace TerkirdoComputer.Cli;
 
 public static class CommandLineParser
 {
-    public const string Version = "2.0.0";
+    public const string Version = "2.1.0";
 
     public static int Run(string[] args, TextReader stdin, TextWriter stdout, TextWriter stderr)
     {
@@ -53,18 +53,8 @@ public static class CommandLineParser
                     return RunConfig(args[1..], stdout, stderr);
 
                 case "list-apps":
-                    using (var automation = new AutomationService())
-                    {
-                        var handlers = new ToolHandlers(automation);
-                        var result = handlers.CallTool("list_apps", new Dictionary<string, object?>());
-                        if (result.IsError)
-                        {
-                            stderr.WriteLine(result.Content[0].Text);
-                            return 1;
-                        }
-                        stdout.WriteLine(result.Content[0].Text);
-                    }
-                    return 0;
+                case "list_apps":
+                    return RunListApps(args[1..], stdout, stderr);
 
                 case "snapshot":
                     return RunSnapshot(args[1..], stdout, stderr);
@@ -104,6 +94,11 @@ public static class CommandLineParser
                 case "follow_trajectory":
                 case "trajectory":
                     return RunTrajectory(args[1..], stdout, stderr);
+
+                case "timeslices":
+                case "execute-timeslices":
+                case "execute_timeslices":
+                    return RunTimeslices(args[1..], stdout, stderr);
 
                 case "probe-screen":
                 case "probe_screen":
@@ -200,6 +195,48 @@ public static class CommandLineParser
         return 0;
     }
 
+    private static int RunListApps(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        bool jsonOutput = false;
+        foreach (string arg in args)
+        {
+            if (arg == "--json")
+            {
+                jsonOutput = true;
+            }
+            else
+            {
+                stderr.WriteLine($"unknown list-apps option: {arg}");
+                return 1;
+            }
+        }
+
+        using var automation = new AutomationService();
+        if (jsonOutput)
+        {
+            var items = automation.ListAppItems();
+            var payload = new
+            {
+                ok = true,
+                count = items.Count,
+                items
+            };
+            stdout.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        var handlers = new ToolHandlers(automation);
+        var result = handlers.CallTool("list_apps", new Dictionary<string, object?>());
+        if (result.IsError)
+        {
+            stderr.WriteLine(result.Content[0].Text);
+            return 1;
+        }
+
+        stdout.WriteLine(result.Content[0].Text);
+        return 0;
+    }
+
     private static int RunConfig(string[] args, TextWriter stdout, TextWriter stderr)
     {
         string sub = args.Length > 0 ? args[0].ToLowerInvariant() : "list";
@@ -274,6 +311,7 @@ public static class CommandLineParser
         bool includeAx = true;
         bool includeScreenshot = true;
         bool clientOnly = false;
+        bool ensureFreshAfterFocus = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -352,6 +390,18 @@ public static class CommandLineParser
                     }
                     break;
 
+                case "--ensure-fresh-after-focus":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool parsedEf))
+                    {
+                        i++;
+                        ensureFreshAfterFocus = parsedEf;
+                    }
+                    else
+                    {
+                        ensureFreshAfterFocus = true;
+                    }
+                    break;
+
                 default:
                     if (arg.StartsWith('-'))
                     {
@@ -385,7 +435,8 @@ public static class CommandLineParser
             ["app"] = app,
             ["include_ax"] = includeAx,
             ["include_screenshot"] = includeScreenshot,
-            ["client_only"] = clientOnly
+            ["client_only"] = clientOnly,
+            ["ensure_fresh_after_focus"] = ensureFreshAfterFocus
         };
         if (textLimitMax) toolArgs["text_limit"] = "max";
         else if (textLimit.HasValue) toolArgs["text_limit"] = textLimit.Value;
@@ -670,7 +721,16 @@ public static class CommandLineParser
             }
 
             string text = string.Join(" ", textParts);
-            var result = ActionLock.Execute(() => ClipboardService.SetClipboard(text, null, paste));
+            var result = ActionLock.Execute(() =>
+            {
+                if (paste)
+                {
+                    PanicBrake.EnsureArmedOnActionEntry("set_clipboard");
+                    PanicBrake.EnsureNotReservedPanicChord([PanicBrake.VK_CONTROL, 0x56]);
+                    _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+                }
+                return ClipboardService.SetClipboard(text, null, paste);
+            });
             stdout.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
             return 0;
         }
@@ -694,6 +754,7 @@ public static class CommandLineParser
         double? y = null;
         double? width = null;
         double? height = null;
+        bool ensureFreshAfterFocus = false;
 
         var positional = new List<string>();
         for (int i = 0; i < args.Length; i++)
@@ -714,6 +775,17 @@ public static class CommandLineParser
                     break;
                 case "--height" when i + 1 < args.Length:
                     if (double.TryParse(args[++i], out double ph)) height = ph;
+                    break;
+                case "--ensure-fresh-after-focus":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool efWin))
+                    {
+                        i++;
+                        ensureFreshAfterFocus = efWin;
+                    }
+                    else
+                    {
+                        ensureFreshAfterFocus = true;
+                    }
                     break;
                 default:
                     if (!args[i].StartsWith('-'))
@@ -747,7 +819,7 @@ public static class CommandLineParser
             return 1;
         }
 
-        var result = ActionLock.Execute(() => WindowManager.ManageWindow(app, pid, action, x, y, width, height));
+        var result = ActionLock.Execute(() => WindowManager.ManageWindow(app, pid, action, x, y, width, height, ensureFreshAfterFocus));
         stdout.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
         return 0;
     }
@@ -761,6 +833,7 @@ public static class CommandLineParser
         double? height = null;
         string? format = null;
         int? maxDimension = null;
+        bool ensureFreshAfterFocus = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -812,6 +885,17 @@ public static class CommandLineParser
                     }
                     maxDimension = md;
                     break;
+                case "--ensure-fresh-after-focus":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool efScr))
+                    {
+                        i++;
+                        ensureFreshAfterFocus = efScr;
+                    }
+                    else
+                    {
+                        ensureFreshAfterFocus = true;
+                    }
+                    break;
                 default:
                     stderr.WriteLine($"unknown screen option: {args[i]}");
                     return 1;
@@ -820,7 +904,7 @@ public static class CommandLineParser
 
         try
         {
-            var snapshot = ScreenCapture.CaptureScreen(display, x, y, width, height, format, maxDimension);
+            var snapshot = ScreenCapture.CaptureScreen(display, x, y, width, height, format, maxDimension, ensureFreshAfterFocus);
             stdout.WriteLine(JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true }));
             return 0;
         }
@@ -939,6 +1023,203 @@ public static class CommandLineParser
         return 0;
     }
 
+    private static int RunTimeslices(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string? app = null;
+        int? pid = null;
+        string? slicesJson = null;
+        string? slicesFile = null;
+        double? sliceMs = null;
+        double? tapMs = null;
+        double? totalDeltaX = null;
+        double? totalDeltaY = null;
+        string? coordinateSpace = null;
+        string? method = null;
+        string? focusPolicy = null;
+        int? focusTimeoutMs = null;
+        bool? allowSamePid = null;
+        bool? ensureFreshAfterFocus = null;
+        int? handoffGraceMs = null;
+        string? handoffReleaseKeysJson = null;
+        string? argsJson = null;
+        string? argsFile = null;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--app" when i + 1 < args.Length:
+                    app = args[++i];
+                    break;
+                case "--pid" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out int p) || p <= 0)
+                    {
+                        stderr.WriteLine("--pid requires a positive integer");
+                        return 1;
+                    }
+                    pid = p;
+                    break;
+                case "--slices" when i + 1 < args.Length:
+                    slicesJson = args[++i];
+                    break;
+                case "--slices-file" when i + 1 < args.Length:
+                    slicesFile = args[++i];
+                    break;
+                case "--slice-ms" when i + 1 < args.Length:
+                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double sm))
+                    {
+                        stderr.WriteLine("--slice-ms requires a valid number");
+                        return 1;
+                    }
+                    sliceMs = sm;
+                    break;
+                case "--tap-ms" when i + 1 < args.Length:
+                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double tm))
+                    {
+                        stderr.WriteLine("--tap-ms requires a valid number");
+                        return 1;
+                    }
+                    tapMs = tm;
+                    break;
+                case "--total-delta-x" when i + 1 < args.Length:
+                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double tdx))
+                    {
+                        stderr.WriteLine("--total-delta-x requires a valid number");
+                        return 1;
+                    }
+                    totalDeltaX = tdx;
+                    break;
+                case "--total-delta-y" when i + 1 < args.Length:
+                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double tdy))
+                    {
+                        stderr.WriteLine("--total-delta-y requires a valid number");
+                        return 1;
+                    }
+                    totalDeltaY = tdy;
+                    break;
+                case "--coordinate-space" when i + 1 < args.Length:
+                    coordinateSpace = args[++i];
+                    break;
+                case "--method" when i + 1 < args.Length:
+                    method = args[++i];
+                    break;
+                case "--focus-policy" when i + 1 < args.Length:
+                    focusPolicy = args[++i];
+                    break;
+                case "--focus-timeout-ms" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out int ftm))
+                    {
+                        stderr.WriteLine("--focus-timeout-ms requires an integer");
+                        return 1;
+                    }
+                    focusTimeoutMs = ftm;
+                    break;
+                case "--allow-same-pid":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool asp))
+                    {
+                        i++;
+                        allowSamePid = asp;
+                    }
+                    else
+                    {
+                        allowSamePid = true;
+                    }
+                    break;
+                case "--ensure-fresh-after-focus":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool ef))
+                    {
+                        i++;
+                        ensureFreshAfterFocus = ef;
+                    }
+                    else
+                    {
+                        ensureFreshAfterFocus = true;
+                    }
+                    break;
+                case "--handoff-grace-ms" when i + 1 < args.Length:
+                    if (!int.TryParse(args[++i], out int hgm))
+                    {
+                        stderr.WriteLine("--handoff-grace-ms requires an integer");
+                        return 1;
+                    }
+                    handoffGraceMs = hgm;
+                    break;
+                case "--handoff-release-keys" when i + 1 < args.Length:
+                    handoffReleaseKeysJson = args[++i];
+                    break;
+                case "--args" when i + 1 < args.Length:
+                    argsJson = args[++i];
+                    break;
+                case "--args-file" when i + 1 < args.Length:
+                    argsFile = args[++i];
+                    break;
+                default:
+                    stderr.WriteLine($"unknown timeslices option: {args[i]}");
+                    return 1;
+            }
+        }
+
+        var toolArgs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(argsJson) || !string.IsNullOrEmpty(argsFile))
+        {
+            string raw = !string.IsNullOrEmpty(argsJson) ? argsJson : File.ReadAllText(argsFile!);
+            var obj = JsonNode.Parse(raw)?.AsObject();
+            if (obj != null)
+            {
+                foreach (var kv in obj)
+                {
+                    toolArgs[kv.Key] = JsonNodeToObject(kv.Value);
+                }
+            }
+        }
+
+        string? rawSlices = !string.IsNullOrEmpty(slicesJson)
+            ? slicesJson
+            : (!string.IsNullOrEmpty(slicesFile) ? File.ReadAllText(slicesFile) : null);
+
+        if (!string.IsNullOrWhiteSpace(rawSlices))
+        {
+            toolArgs["slices"] = rawSlices;
+        }
+
+        if (!toolArgs.ContainsKey("slices"))
+        {
+            stderr.WriteLine("Usage: timeslices --slices '<json-array>' [--app <name|pid:N>] [--pid <N>] [--slice-ms <8..1000>] [--tap-ms <ms>] [--total-delta-x <px>] [--total-delta-y <px>] [--focus-policy <abort|pause_and_resume>] [--focus-timeout-ms <100..30000>] [--allow-same-pid <true|false>] [--ensure-fresh-after-focus] [--handoff-grace-ms <0..2000>] [--method <hardware|app_post|stealth>]");
+            return 1;
+        }
+
+        if (!toolArgs.ContainsKey("skip_snapshot"))
+        {
+            toolArgs["skip_snapshot"] = true;
+        }
+        if (!string.IsNullOrEmpty(app)) toolArgs["app"] = app;
+        if (pid.HasValue) toolArgs["pid"] = pid.Value;
+        if (sliceMs.HasValue) toolArgs["slice_ms"] = sliceMs.Value;
+        if (tapMs.HasValue) toolArgs["tap_ms"] = tapMs.Value;
+        if (totalDeltaX.HasValue) toolArgs["total_delta_x"] = totalDeltaX.Value;
+        if (totalDeltaY.HasValue) toolArgs["total_delta_y"] = totalDeltaY.Value;
+        if (!string.IsNullOrEmpty(coordinateSpace)) toolArgs["coordinate_space"] = coordinateSpace;
+        if (!string.IsNullOrEmpty(method)) toolArgs["method"] = method;
+        if (!string.IsNullOrEmpty(focusPolicy)) toolArgs["focus_policy"] = focusPolicy;
+        if (focusTimeoutMs.HasValue) toolArgs["focus_timeout_ms"] = focusTimeoutMs.Value;
+        if (allowSamePid.HasValue) toolArgs["allow_same_pid"] = allowSamePid.Value;
+        if (ensureFreshAfterFocus.HasValue) toolArgs["ensure_fresh_after_focus"] = ensureFreshAfterFocus.Value;
+        if (handoffGraceMs.HasValue) toolArgs["handoff_grace_ms"] = handoffGraceMs.Value;
+        if (!string.IsNullOrEmpty(handoffReleaseKeysJson)) toolArgs["handoff_release_keys"] = handoffReleaseKeysJson;
+
+        using var automation = new AutomationService();
+        var handlers = new ToolHandlers(automation);
+        var result = handlers.CallTool("execute_timeslices", toolArgs);
+        if (result.IsError)
+        {
+            stderr.WriteLine(result.Content.FirstOrDefault()?.Text ?? "execute_timeslices failed");
+            return 1;
+        }
+
+        stdout.WriteLine(result.Content.FirstOrDefault()?.Text ?? "{}");
+        return 0;
+    }
+
     private static int RunProbe(string[] args, TextWriter stdout, TextWriter stderr)
     {
         string? app = null;
@@ -949,6 +1230,7 @@ public static class CommandLineParser
         string? regionsJson = null;
         string? argsJson = null;
         string? argsFile = null;
+        bool? ensureFreshAfterFocus = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -983,6 +1265,17 @@ public static class CommandLineParser
                 case "--args-file" when i + 1 < args.Length:
                     argsFile = args[++i];
                     break;
+                case "--ensure-fresh-after-focus":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool efPrb))
+                    {
+                        i++;
+                        ensureFreshAfterFocus = efPrb;
+                    }
+                    else
+                    {
+                        ensureFreshAfterFocus = true;
+                    }
+                    break;
                 default:
                     stderr.WriteLine($"unknown probe option: {args[i]}");
                     return 1;
@@ -1009,6 +1302,7 @@ public static class CommandLineParser
         if (!string.IsNullOrEmpty(coordinateSpace)) toolArgs["coordinate_space"] = coordinateSpace;
         if (!string.IsNullOrEmpty(pointsJson)) toolArgs["points"] = pointsJson;
         if (!string.IsNullOrEmpty(regionsJson)) toolArgs["regions"] = regionsJson;
+        if (ensureFreshAfterFocus.HasValue) toolArgs["ensure_fresh_after_focus"] = ensureFreshAfterFocus.Value;
 
         using var automation = new AutomationService();
         var handlers = new ToolHandlers(automation);
@@ -1387,6 +1681,9 @@ public static class CommandLineParser
                 return "Usage:\n  open-computer-use.exe mcp\n\nStart the stdio MCP server.\n";
             case "serve":
                 return "Usage:\n  open-computer-use.exe serve [--port <number>] [--token <secret>] [--host <ip>] [--allow-remote]\n\nStart the REST API daemon with Swagger UI at /swagger and handoff at /discover.\n  --allow-remote, -r   Allow connections from remote machines (binds to 0.0.0.0).\n  --host <ip>          Specify bind IP address (default: 127.0.0.1).\n";
+            case "list-apps":
+            case "list_apps":
+                return "Usage:\n  open-computer-use.exe list-apps [--json]\n\nList running top-level desktop applications (legacy text lines by default, or structured { ok, count, items } JSON with --json).\n";
             case "call":
                 return "Usage:\n  open-computer-use.exe call <tool> [--args '<json-object>']\n  open-computer-use.exe call --calls '<json-array>'\n\nThe JSON array form keeps all calls in one process so element_index state can be reused.\n";
             case "snapshot":
@@ -1407,6 +1704,10 @@ public static class CommandLineParser
             case "follow-trajectory":
             case "trajectory":
                 return "Usage:\n  open-computer-use.exe follow-trajectory --waypoints '<json>' [--app <name|pid:N>] [--pid <N>] [--interval-ms <ms>] [--coordinate-space <client|window|screen>] [--method <hardware|app_post|stealth>] [--hold-button] [--humanize <none|subtle|natural|fast>]\n\nPlay a continuous 60Hz-120Hz monotonic QPC cursor trajectory.\n";
+            case "timeslices":
+            case "execute-timeslices":
+            case "execute_timeslices":
+                return "Usage:\n  open-computer-use.exe timeslices --slices '<json>' [--app <name|pid:N>] [--pid <N>] [--slice-ms <8..1000>] [--tap-ms <ms>] [--total-delta-x <px>] [--total-delta-y <px>] [--focus-policy <abort|pause_and_resume>] [--focus-timeout-ms <100..30000>] [--allow-same-pid <true|false>] [--ensure-fresh-after-focus] [--handoff-grace-ms <0..2000>] [--method <hardware|app_post|stealth>]\n\nExecute stateful QPC-scheduled multi-input timeslices with Set-Diff continuity, FocusInterlock, and Ctrl+F12 PanicBrake safety.\n";
             case "probe-screen":
             case "probe":
                 return "Usage:\n  open-computer-use.exe probe-screen [--app <name|pid:N>] [--pid <N>] [--display <id>] [--coordinate-space <client|window|screen>] [--points '<json>'] [--regions '<json>']\n\nRun sub-millisecond pixel, FNV-1a region hash, and centroid sensing.\n";
@@ -1432,13 +1733,14 @@ Commands:
   mcp                  Start the stdio MCP server.
   serve                Start the REST + Full-Duplex WebSocket (/ws/control) daemon (Default: http://127.0.0.1:5005).
   doctor               Print Windows runtime notes.
-  list-apps            Print running apps with top-level windows.
+  list-apps [--json]   Print running apps with top-level windows (structured JSON with --json).
   snapshot <app>       Print the current UI Automation snapshot for an app.
   call <tool>          Call one tool, or run a JSON array of tool calls.
   clipboard            Get or set the Windows clipboard (text/image/paste).
   window               Manage application window (focus, minimize, maximize, restore, move, resize).
   screen               Capture multi-monitor display, ROI region, or full virtual desktop.
   follow-trajectory    Play a 60Hz-120Hz monotonic QPC cursor trajectory.
+  timeslices           Execute stateful QPC-scheduled multi-input timeslices (Set-Diff & FocusInterlock).
   probe-screen         Sub-millisecond pixel, FNV-1a region hash, and centroid sensor.
   wait-for             120Hz pixel/hash/centroid signal reflex with <2ms on_match reaction.
   shared-frame         Manage zero-copy TKSM Seqlock shared-memory frame ring (start/stop/status).

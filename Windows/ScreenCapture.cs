@@ -11,6 +11,15 @@ public static class ScreenCapture
     private static readonly ImageCodecInfo? CachedJpegEncoder =
         ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
 
+    [ThreadStatic]
+    internal static int LastZOrderCloakedQueryCount;
+
+    [ThreadStatic]
+    internal static IntPtr LastZOrderTrackedHwnd;
+
+    [ThreadStatic]
+    internal static int LastZOrderTrackedHwndCloakedQueries;
+
     /// <summary>
     /// Checks if DXGI Desktop Duplication / GPU display capture is supported and active in the current session.
     /// </summary>
@@ -92,94 +101,45 @@ public static class ScreenCapture
     }
 
     /// <summary>
-    /// Enumerates all connected display monitors using EnumDisplayMonitors.
+    /// Enumerates all connected display monitors via the shared 5-metric + 1,000 ms QPC topology cache.
     /// Guarantees that the primary monitor is the first element in the returned list.
     /// </summary>
     public static List<DisplayDescriptor> GetDisplays()
     {
-        var rawList = new List<(bool isPrimary, DisplayDescriptor desc)>();
-        int enumCount = 0;
-
-        NativeMethods.MonitorEnumProc proc = (IntPtr hMonitor, IntPtr hdcMonitor, ref NativeMethods.RECT lprcMonitor, IntPtr dwData) =>
-        {
-            var mi = new NativeMethods.MONITORINFOEX();
-            mi.cbSize = Marshal.SizeOf<NativeMethods.MONITORINFOEX>();
-            if (NativeMethods.GetMonitorInfo(hMonitor, ref mi))
-            {
-                enumCount++;
-                bool isPrimary = (mi.dwFlags & NativeMethods.MONITORINFOF_PRIMARY) != 0;
-                string name = string.IsNullOrWhiteSpace(mi.szDevice) ? $"DISPLAY{enumCount}" : mi.szDevice;
-                int width = mi.rcMonitor.Right - mi.rcMonitor.Left;
-                int height = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
-
-                var descriptor = new DisplayDescriptor
-                {
-                    Index = enumCount,
-                    Name = name,
-                    IsPrimary = isPrimary,
-                    Bounds = new Frame(mi.rcMonitor.Left, mi.rcMonitor.Top, width, height)
-                };
-
-                rawList.Add((isPrimary, descriptor));
-            }
-            return true;
-        };
-
-        NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
-
-        if (rawList.Count == 0)
-        {
-            int w = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSCREEN);
-            int h = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSCREEN);
-            return
-            [
-                new DisplayDescriptor
-                {
-                    Index = 1,
-                    Name = "DISPLAY1",
-                    IsPrimary = true,
-                    Bounds = new Frame(0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080)
-                }
-            ];
-        }
-
-        // Primary display MUST be first in the returned list
-        var ordered = rawList
-            .OrderByDescending(x => x.isPrimary)
-            .Select(x => x.desc)
-            .ToList();
-
-        for (int i = 0; i < ordered.Count; i++)
-        {
-            ordered[i].Index = i + 1;
-        }
-
-        return ordered;
+        var topology = DxgiCapture.GetCachedTopology();
+        return [.. topology.DisplayDescriptors];
     }
 
-    private static (Bitmap Bitmap, string NormDisplay, List<DisplayDescriptor> Displays, Frame? RegionFrame) CaptureScreenBitmapCore(
+    internal static void ResolveScreenCaptureRect(
         string display,
         double? regionX,
         double? regionY,
         double? regionWidth,
         double? regionHeight,
-        bool fastNonBlocking = false)
+        out int captureX,
+        out int captureY,
+        out int captureWidth,
+        out int captureHeight,
+        out string normDisplay,
+        out CachedMonitorTopology topology,
+        out Frame? regionFrame,
+        bool buildRegionFrame = false)
     {
         bool hasRegion = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight);
-        var displays = GetDisplays();
-        string norm = string.IsNullOrWhiteSpace(display) ? "all" : display.Trim().ToLowerInvariant();
+        topology = DxgiCapture.GetCachedTopology();
+        normDisplay = string.IsNullOrWhiteSpace(display) ? "all" : display.Trim().ToLowerInvariant();
 
         int baseX;
         int baseY;
         int baseWidth;
         int baseHeight;
 
-        if (norm == "all")
+        if (normDisplay == "all")
         {
-            baseX = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
-            baseY = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
-            baseWidth = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
-            baseHeight = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+            baseX = topology.VirtualX;
+            baseY = topology.VirtualY;
+            baseWidth = topology.VirtualWidth;
+            baseHeight = topology.VirtualHeight;
 
             if (baseWidth <= 0 || baseHeight <= 0)
             {
@@ -192,11 +152,31 @@ public static class ScreenCapture
         else
         {
             DisplayDescriptor? target = null;
-            if (int.TryParse(norm, out int displayIdx))
+            var descriptors = topology.DisplayDescriptors;
+            if (int.TryParse(normDisplay, out int displayIdx))
             {
-                target = displays.FirstOrDefault(d => d.Index == displayIdx);
+                for (int i = 0; i < descriptors.Length; i++)
+                {
+                    if (descriptors[i].Index == displayIdx)
+                    {
+                        target = descriptors[i];
+                        break;
+                    }
+                }
             }
-            target ??= displays.FirstOrDefault(d => string.Equals(d.Name, norm, StringComparison.OrdinalIgnoreCase));
+
+            if (target == null)
+            {
+                for (int i = 0; i < descriptors.Length; i++)
+                {
+                    if (string.Equals(descriptors[i].Name, normDisplay, StringComparison.OrdinalIgnoreCase))
+                    {
+                        target = descriptors[i];
+                        break;
+                    }
+                }
+            }
+
             if (target == null)
             {
                 throw new ArgumentException($"displayNotFound(\"{display}\")");
@@ -211,12 +191,7 @@ public static class ScreenCapture
         if (baseWidth <= 0) baseWidth = 1920;
         if (baseHeight <= 0) baseHeight = 1080;
 
-        int captureX;
-        int captureY;
-        int captureWidth;
-        int captureHeight;
-        Frame? regionFrame = null;
-
+        regionFrame = null;
         if (hasRegion)
         {
             int relX = (int)Math.Round(regionX!.Value);
@@ -225,7 +200,10 @@ public static class ScreenCapture
             captureHeight = Math.Clamp((int)Math.Round(regionHeight!.Value), 1, 16384);
             captureX = baseX + relX;
             captureY = baseY + relY;
-            regionFrame = new Frame(relX, relY, captureWidth, captureHeight);
+            if (buildRegionFrame)
+            {
+                regionFrame = new Frame(relX, relY, captureWidth, captureHeight);
+            }
         }
         else
         {
@@ -234,6 +212,157 @@ public static class ScreenCapture
             captureWidth = baseWidth;
             captureHeight = baseHeight;
         }
+    }
+
+    internal static bool TryAcquireScreenRegionLease(
+        string display,
+        double? regionX,
+        double? regionY,
+        double? regionWidth,
+        double? regionHeight,
+        bool fastNonBlocking,
+        out DxgiFrameLease lease,
+        out int screenX,
+        out int screenY)
+    {
+        ResolveScreenCaptureRect(
+            display,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            out screenX,
+            out screenY,
+            out int captureWidth,
+            out int captureHeight,
+            out _,
+            out _,
+            out _,
+            buildRegionFrame: false);
+
+        uint? dxgiTimeout = fastNonBlocking ? 0u : null;
+        return DxgiCapture.TryAcquireRegionLease(
+            screenX,
+            screenY,
+            captureWidth,
+            captureHeight,
+            IntPtr.Zero,
+            dxgiTimeout,
+            out lease);
+    }
+
+    internal static bool TryAcquireWindowRegionLease(
+        IntPtr hwnd,
+        bool clientOnly,
+        double? regionX,
+        double? regionY,
+        double? regionWidth,
+        double? regionHeight,
+        bool fastNonBlocking,
+        out DxgiFrameLease lease,
+        out int screenX,
+        out int screenY)
+    {
+        lease = default;
+        screenX = 0;
+        screenY = 0;
+
+        bool hasRegion = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight, "region_");
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd) || NativeMethods.IsIconic(hwnd))
+        {
+            return false;
+        }
+
+        int baseScreenX;
+        int baseScreenY;
+        int baseWidth;
+        int baseHeight;
+
+        if (clientOnly)
+        {
+            if (!NativeMethods.TryGetCapturableWindowRect(hwnd, out _) ||
+                !NativeMethods.TryGetClientScreenRect(hwnd, out var clientRect))
+            {
+                return false;
+            }
+
+            baseScreenX = clientRect.Left;
+            baseScreenY = clientRect.Top;
+            baseWidth = clientRect.Right - clientRect.Left;
+            baseHeight = clientRect.Bottom - clientRect.Top;
+        }
+        else
+        {
+            if (!NativeMethods.TryGetWindowScreenRect(hwnd, out var winRect))
+            {
+                return false;
+            }
+
+            baseScreenX = winRect.Left;
+            baseScreenY = winRect.Top;
+            baseWidth = winRect.Right - winRect.Left;
+            baseHeight = winRect.Bottom - winRect.Top;
+        }
+
+        if (baseWidth <= 0 || baseHeight <= 0)
+        {
+            return false;
+        }
+
+        int roiW;
+        int roiH;
+        if (hasRegion)
+        {
+            int relX = (int)Math.Round(regionX!.Value);
+            int relY = (int)Math.Round(regionY!.Value);
+            roiW = Math.Clamp((int)Math.Round(regionWidth!.Value), 1, 16384);
+            roiH = Math.Clamp((int)Math.Round(regionHeight!.Value), 1, 16384);
+            screenX = baseScreenX + relX;
+            screenY = baseScreenY + relY;
+        }
+        else
+        {
+            screenX = baseScreenX;
+            screenY = baseScreenY;
+            roiW = baseWidth;
+            roiH = baseHeight;
+        }
+
+        uint? dxgiTimeout = fastNonBlocking ? 0u : null;
+        return DxgiCapture.TryAcquireRegionLease(
+            screenX,
+            screenY,
+            roiW,
+            roiH,
+            hwnd,
+            dxgiTimeout,
+            out lease);
+    }
+
+    private static (Bitmap Bitmap, string NormDisplay, List<DisplayDescriptor> Displays, Frame? RegionFrame) CaptureScreenBitmapCore(
+        string display,
+        double? regionX,
+        double? regionY,
+        double? regionWidth,
+        double? regionHeight,
+        bool fastNonBlocking = false)
+    {
+        ResolveScreenCaptureRect(
+            display,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            out int captureX,
+            out int captureY,
+            out int captureWidth,
+            out int captureHeight,
+            out string norm,
+            out var topology,
+            out var regionFrame,
+            buildRegionFrame: true);
+
+        List<DisplayDescriptor> displays = [.. topology.DisplayDescriptors];
 
         uint? dxgiTimeout = fastNonBlocking ? 0u : null;
         Bitmap? capturedBitmap = null;
@@ -268,9 +397,16 @@ public static class ScreenCapture
         double? regionWidth = null,
         double? regionHeight = null,
         string? formatOverride = null,
-        int? maxDimensionOverride = null)
+        int? maxDimensionOverride = null,
+        bool ensureFreshAfterFocus = false)
     {
         var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride);
+        _ = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight);
+
+        bool? freshFrameAcquired = ensureFreshAfterFocus
+            ? WindowManager.EnsureFreshFrameForObservation(IntPtr.Zero, display)
+            : null;
+
         var (capturedBitmap, norm, displays, regionFrame) = CaptureScreenBitmapCore(
             display,
             regionX,
@@ -292,7 +428,8 @@ public static class ScreenCapture
                     Height = finalHeight,
                     Base64 = base64
                 },
-                Displays = displays
+                Displays = displays,
+                FreshFrameAcquired = freshFrameAcquired
             };
         }
     }
@@ -311,9 +448,15 @@ public static class ScreenCapture
         double? regionWidth = null,
         double? regionHeight = null,
         string? formatOverride = null,
-        int? maxDimensionOverride = null)
+        int? maxDimensionOverride = null,
+        bool ensureFreshAfterFocus = false)
     {
         var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride);
+        _ = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight);
+        if (ensureFreshAfterFocus)
+        {
+            _ = WindowManager.EnsureFreshFrameForObservation(IntPtr.Zero, display);
+        }
         var (capturedBitmap, _, _, _) = CaptureScreenBitmapCore(
             display,
             regionX,
@@ -418,6 +561,9 @@ public static class ScreenCapture
     /// </summary>
     public static bool IsRectUnoccludedInZOrder(IntPtr hwnd, int roiLeft, int roiTop, int roiRight, int roiBottom)
     {
+        LastZOrderCloakedQueryCount = 0;
+        LastZOrderTrackedHwndCloakedQueries = 0;
+
         if (roiRight <= roiLeft || roiBottom <= roiTop)
         {
             return false;
@@ -438,8 +584,8 @@ public static class ScreenCapture
         if (vW <= 0 || vH <= 0 ||
             roiLeft < vX ||
             roiTop < vY ||
-            roiRight > (vX + vW) ||
-            roiBottom > (vY + vH))
+            roiRight > ((long)vX + vW) ||
+            roiBottom > ((long)vY + vH))
         {
             return false;
         }
@@ -466,19 +612,66 @@ public static class ScreenCapture
 
             if (NativeMethods.IsWindowVisible(above) &&
                 !NativeMethods.IsIconic(above) &&
-                !NativeMethods.IsCloaked(above) &&
                 NativeMethods.GetWindowRect(above, out var r) &&
                 r.Right > r.Left &&
                 r.Bottom > r.Top &&
                 r.Left < roiRight &&
                 r.Right > roiLeft &&
                 r.Top < roiBottom &&
-                r.Bottom > roiTop)
+                r.Bottom > roiTop &&
+                !QueryIsCloakedForZOrder(above))
             {
                 return false;
             }
 
             above = NativeMethods.GetWindow(above, NativeMethods.GW_HWNDPREV);
+        }
+
+        return true;
+    }
+
+    private static bool QueryIsCloakedForZOrder(IntPtr hwnd)
+    {
+        LastZOrderCloakedQueryCount++;
+        if (LastZOrderTrackedHwnd != IntPtr.Zero && hwnd == LastZOrderTrackedHwnd)
+        {
+            LastZOrderTrackedHwndCloakedQueries++;
+        }
+        return NativeMethods.IsCloaked(hwnd);
+    }
+
+    internal static bool EvaluateZOrderSequenceForTest(
+        ReadOnlySpan<(bool Visible, bool Iconic, NativeMethods.RECT Rect, bool Cloaked)> higherWindows,
+        int roiLeft,
+        int roiTop,
+        int roiRight,
+        int roiBottom,
+        out int cloakedQueries)
+    {
+        cloakedQueries = 0;
+        if (roiRight <= roiLeft || roiBottom <= roiTop)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < higherWindows.Length; i++)
+        {
+            ref readonly var w = ref higherWindows[i];
+            if (w.Visible &&
+                !w.Iconic &&
+                w.Rect.Right > w.Rect.Left &&
+                w.Rect.Bottom > w.Rect.Top &&
+                w.Rect.Left < roiRight &&
+                w.Rect.Right > roiLeft &&
+                w.Rect.Top < roiBottom &&
+                w.Rect.Bottom > roiTop)
+            {
+                cloakedQueries++;
+                if (!w.Cloaked)
+                {
+                    return false;
+                }
+            }
         }
 
         return true;
@@ -983,6 +1176,94 @@ public static class ScreenCapture
         finally
         {
             source.UnlockBits(data);
+        }
+    }
+
+    internal static unsafe ulong ComputeBitmapFnv1aHash(Bitmap source)
+    {
+        int width = source.Width;
+        int height = source.Height;
+        if (width <= 0 || height <= 0)
+        {
+            return 14695981039346656037UL;
+        }
+
+        var rect = new Rectangle(0, 0, width, height);
+        var data = source.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            return ScreenProbe.ComputeFnv1aHashBgra32Ptr(data.Scan0, width, height, data.Stride);
+        }
+        finally
+        {
+            source.UnlockBits(data);
+        }
+    }
+
+    internal static unsafe void CopyPinnedBgra32(scoped in DxgiFrameLease lease, Span<byte> destination)
+    {
+        int width = lease.RoiWidth;
+        int height = lease.RoiHeight;
+        int packedStride = width * 4;
+        long totalBytesLong = (long)packedStride * height;
+        if (!lease.IsValid || width <= 0 || height <= 0 || totalBytesLong > destination.Length)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(destination),
+                $"Destination buffer ({destination.Length} B) is smaller than frame byte count ({totalBytesLong} B).");
+        }
+
+        byte* srcBase = (byte*)lease.RoiPtr;
+        int srcStride = lease.Stride;
+
+        fixed (byte* dstBase = destination)
+        {
+            if (srcStride == packedStride)
+            {
+                Buffer.MemoryCopy(srcBase, dstBase, destination.Length, totalBytesLong);
+            }
+            else
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    Buffer.MemoryCopy(
+                        srcBase + ((long)y * srcStride),
+                        dstBase + ((long)y * packedStride),
+                        packedStride,
+                        packedStride);
+                }
+            }
+        }
+
+        GC.KeepAlive(lease.Buffer);
+    }
+
+    internal static byte[] EncodePinnedBgraToBytes(
+        scoped in DxgiFrameLease lease,
+        ImageCaptureConfig cfg,
+        out int finalWidth,
+        out int finalHeight,
+        out string mimeType)
+    {
+        if (!lease.IsValid || lease.RoiWidth <= 0 || lease.RoiHeight <= 0)
+        {
+            throw new ArgumentException("Invalid DXGI frame lease for encoding.", nameof(lease));
+        }
+
+        try
+        {
+            using var roiBmp = new Bitmap(
+                lease.RoiWidth,
+                lease.RoiHeight,
+                lease.Stride,
+                PixelFormat.Format32bppArgb,
+                lease.RoiPtr);
+
+            return EncodeBitmapToBytes(roiBmp, cfg, out finalWidth, out finalHeight, out mimeType);
+        }
+        finally
+        {
+            GC.KeepAlive(lease.Buffer);
         }
     }
 }

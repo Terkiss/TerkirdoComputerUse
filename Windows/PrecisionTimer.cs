@@ -181,4 +181,115 @@ public static class PrecisionTimer
             }
         }
     }
+
+    /// <summary>
+    /// Waits for a relative duration (ms) while continuously polling <see cref="PanicBrake"/>,
+    /// <paramref name="cancellationToken"/>, and optional <paramref name="expectedReleaseEpoch"/>.
+    /// </summary>
+    public static TimerWaitOutcome WaitMsInterruptible(
+        double milliseconds,
+        CancellationToken cancellationToken = default,
+        long? expectedReleaseEpoch = null,
+        string? operationName = null)
+    {
+        if (PanicBrake.PollAndTripIfPressed(operationName))
+        {
+            return TimerWaitOutcome.EmergencyStopped;
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return TimerWaitOutcome.Cancelled;
+        }
+
+        if (expectedReleaseEpoch.HasValue && ActiveInputTracker.ReleaseEpoch != expectedReleaseEpoch.Value)
+        {
+            return TimerWaitOutcome.ReleaseEpochChanged;
+        }
+
+        if (milliseconds <= 0.0 || !double.IsFinite(milliseconds))
+        {
+            return TimerWaitOutcome.Completed;
+        }
+
+        EnsureInitialized();
+        double ticksPerMs = Stopwatch.Frequency / 1000.0;
+        long targetTicks = Stopwatch.GetTimestamp() + (long)Math.Round(milliseconds * ticksPerMs);
+        return WaitUntilTimestampInterruptible(targetTicks, cancellationToken, expectedReleaseEpoch, operationName);
+    }
+
+    /// <summary>
+    /// Waits until an absolute monotonic QPC timestamp while polling <see cref="PanicBrake"/>,
+    /// <paramref name="cancellationToken"/>, and optional <paramref name="expectedReleaseEpoch"/> on every iteration.
+    /// </summary>
+    public static TimerWaitOutcome WaitUntilTimestampInterruptible(
+        long targetTicks,
+        CancellationToken cancellationToken = default,
+        long? expectedReleaseEpoch = null,
+        string? operationName = null)
+    {
+        if (PanicBrake.PollAndTripIfPressed(operationName))
+        {
+            return TimerWaitOutcome.EmergencyStopped;
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return TimerWaitOutcome.Cancelled;
+        }
+
+        if (expectedReleaseEpoch.HasValue && ActiveInputTracker.ReleaseEpoch != expectedReleaseEpoch.Value)
+        {
+            return TimerWaitOutcome.ReleaseEpochChanged;
+        }
+
+        if (Stopwatch.GetTimestamp() >= targetTicks)
+        {
+            return TimerWaitOutcome.Completed;
+        }
+
+        EnsureInitialized();
+        long sleepThresholdTicks = (long)(SpinTailThresholdMs * (Stopwatch.Frequency / 1000.0));
+
+        while (true)
+        {
+            if (PanicBrake.PollAndTripIfPressed(operationName))
+            {
+                return TimerWaitOutcome.EmergencyStopped;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return TimerWaitOutcome.Cancelled;
+            }
+
+            if (expectedReleaseEpoch.HasValue && ActiveInputTracker.ReleaseEpoch != expectedReleaseEpoch.Value)
+            {
+                return TimerWaitOutcome.ReleaseEpochChanged;
+            }
+
+            long remainingTicks = targetTicks - Stopwatch.GetTimestamp();
+            if (remainingTicks <= 0)
+            {
+                return TimerWaitOutcome.Completed;
+            }
+
+            if (remainingTicks > sleepThresholdTicks)
+            {
+                SleepOneMillisecondHighRes();
+            }
+            else
+            {
+                Thread.SpinWait(20);
+            }
+        }
+    }
+}
+
+public enum TimerWaitOutcome
+{
+    Completed = 0,
+    EmergencyStopped = 1,
+    Cancelled = 2,
+    ReleaseEpochChanged = 3
 }

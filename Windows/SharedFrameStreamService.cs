@@ -49,6 +49,64 @@ public static class SharedFrameStreamService
 
     private static readonly SemaphoreSlim LifecycleLock = new(1, 1);
     private static ActiveSharedSession? _activeSession;
+    private static int _warmed;
+
+    /// <summary>
+    /// Pre-loads System.IO.MemoryMappedFiles and pre-JITs the zero-copy TKSM / GDI+ scanline hot path once per process
+    /// during daemon startup so the very first StartSync frame publish never pays cold assembly-load or Tier-0 JIT latency.
+    /// </summary>
+    internal static unsafe void EnsureWarm()
+    {
+        if (Interlocked.CompareExchange(ref _warmed, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            string warmName = $"Local\\TerkirdoWarm_{Guid.NewGuid():N}";
+            using var mmf = MemoryMappedFile.CreateNew(warmName, 128, MemoryMappedFileAccess.ReadWrite);
+            using var acc = mmf.CreateViewAccessor(0, 128, MemoryMappedFileAccess.ReadWrite);
+            byte* p = null;
+            acc.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
+            if (p != null)
+            {
+                Volatile.Write(ref *p, 0);
+                acc.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
+
+            using var bmp = new Bitmap(4, 4, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Black);
+            }
+
+            Span<byte> scratch = stackalloc byte[64];
+            _ = ScreenCapture.CopyBitmapBgra32AndHash(bmp, scratch, out _, out _, out _);
+
+            foreach (var m in typeof(SharedFrameStreamService).GetMethods(
+                         System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static))
+            {
+                if (!m.IsGenericMethod)
+                {
+                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(m.MethodHandle);
+                }
+            }
+
+            foreach (var m in typeof(ActiveSharedSession).GetMethods(
+                         System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static))
+            {
+                if (!m.IsGenericMethod)
+                {
+                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(m.MethodHandle);
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort warmup only
+        }
+    }
 
     static SharedFrameStreamService()
     {
@@ -122,17 +180,44 @@ public static class SharedFrameStreamService
         int initialW = 1280;
         int initialH = 720;
         string coordSpace;
+        IntPtr initialHwnd = IntPtr.Zero;
+        int initialPid = pid ?? 0;
 
         if (hasTargetApp)
         {
-            var proc = automationService.ResolveApp(app, pid);
-            IntPtr hwnd = WindowManager.GetTargetHwnd(proc);
-            if (hwnd == IntPtr.Zero) hwnd = proc.MainWindowHandle;
+            Process? proc = null;
+            if (string.IsNullOrWhiteSpace(app) && pid is > 0)
+            {
+                initialPid = pid.Value;
+                initialHwnd = WindowManager.GetTargetHwndByPid(pid.Value);
+                if (initialHwnd == IntPtr.Zero)
+                {
+                    proc = automationService.ResolveApp(app, pid);
+                    initialPid = proc.Id;
+                    initialHwnd = proc.MainWindowHandle;
+                }
+            }
+            else
+            {
+                proc = automationService.ResolveApp(app, pid);
+                initialPid = proc.Id;
+                initialHwnd = WindowManager.GetTargetHwnd(proc);
+                if (initialHwnd == IntPtr.Zero) initialHwnd = proc.MainWindowHandle;
+            }
 
             coordSpace = clientOnly ? "client" : "window";
-            var winBounds = automationService.GetWindowBounds(proc, null, hwnd);
-            var cliBounds = clientOnly && hwnd != IntPtr.Zero ? WindowManager.GetClientScreenBounds(hwnd) : null;
-            var refBounds = cliBounds ?? winBounds;
+            Frame? refBounds = clientOnly && initialHwnd != IntPtr.Zero
+                ? WindowManager.GetClientScreenBounds(initialHwnd)
+                : null;
+            if (refBounds == null && initialHwnd != IntPtr.Zero && NativeMethods.IsCapturableWindow(initialHwnd, out var fastWinBounds))
+            {
+                refBounds = fastWinBounds;
+            }
+            if (refBounds == null)
+            {
+                proc ??= automationService.ResolveApp(app, pid);
+                refBounds = automationService.GetWindowBounds(proc, null, initialHwnd);
+            }
             if (refBounds != null && refBounds.Width > 0 && refBounds.Height > 0)
             {
                 initialW = (int)Math.Round(refBounds.Width);
@@ -175,15 +260,18 @@ public static class SharedFrameStreamService
         // Pre-size slot capacity to monitor ceiling (or explicit test ceiling), capped at 4K (3840x2160x4)
         int maxMonitorW = 1920;
         int maxMonitorH = 1080;
-        try
+        if (!maxWidthOverride.HasValue || !maxHeightOverride.HasValue)
         {
-            foreach (var d in ScreenCapture.GetDisplays())
+            try
             {
-                maxMonitorW = Math.Max(maxMonitorW, (int)Math.Round(d.Bounds.Width));
-                maxMonitorH = Math.Max(maxMonitorH, (int)Math.Round(d.Bounds.Height));
+                foreach (var d in DxgiCapture.GetCachedTopology().DisplayDescriptors)
+                {
+                    maxMonitorW = Math.Max(maxMonitorW, (int)Math.Round(d.Bounds.Width));
+                    maxMonitorH = Math.Max(maxMonitorH, (int)Math.Round(d.Bounds.Height));
+                }
             }
+            catch { }
         }
-        catch { }
 
         int capW = maxWidthOverride.HasValue
             ? Math.Clamp(maxWidthOverride.Value, 16, 3840)
@@ -193,7 +281,7 @@ public static class SharedFrameStreamService
             : Math.Clamp(Math.Max(maxMonitorH, initialH), 64, 2160);
 
         uint maxSlotBytes = (uint)Math.Min((long)capW * capH * 4L, MaxAllowedSlotBytes);
-        string randomHex = RandomNumberGenerator.GetHexString(32, lowercase: true);
+        string randomHex = Guid.NewGuid().ToString("N");
         string mapName = $"Local\\TerkirdoFrame_{randomHex}";
 
         await LifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -211,6 +299,8 @@ public static class SharedFrameStreamService
                 maxSlotBytes,
                 app,
                 pid,
+                initialHwnd,
+                initialPid,
                 display,
                 clientOnly,
                 coordSpace,
@@ -266,6 +356,12 @@ public static class SharedFrameStreamService
             return new SharedFrameStatusResult { Ok = true, Active = false };
         }
         return session.GetStatus();
+    }
+
+    internal static (long StaticShortCircuitSkips, long UnchangedHashSkips) GetActiveSessionDiagnosticsForTest()
+    {
+        var session = Volatile.Read(ref _activeSession);
+        return session != null ? session.GetDiagnosticsForTest() : (0L, 0L);
     }
 
     /// <summary>
@@ -588,8 +684,13 @@ public static class SharedFrameStreamService
         private ulong _lastHash;
         private int _lastWidth;
         private int _lastHeight;
+        private StaticFrameKey _lastStaticKey;
         private ulong _framesPublished;
+        private long _staticShortCircuitSkips;
+        private long _unchangedHashSkips;
         private int _stopped;
+        private IntPtr _cachedHwnd;
+        private int _cachedPid;
 
         public ActiveSharedSession(
             AutomationService automation,
@@ -597,6 +698,8 @@ public static class SharedFrameStreamService
             uint maxSlotBytes,
             string? app,
             int? pid,
+            IntPtr initialHwnd,
+            int initialPid,
             string? display,
             bool clientOnly,
             string coordSpace,
@@ -614,6 +717,8 @@ public static class SharedFrameStreamService
             _totalBytes = HeaderByteSize + (2L * maxSlotBytes);
             _app = app;
             _pid = pid;
+            _cachedHwnd = initialHwnd;
+            _cachedPid = initialPid;
             _display = display;
             _clientOnly = clientOnly;
             _coordSpace = coordSpace;
@@ -653,12 +758,26 @@ public static class SharedFrameStreamService
 
         public void Start()
         {
+            try
+            {
+                CaptureAndPublishOnce();
+            }
+            catch
+            {
+                // Transient capture miss on initial tick; background publisher loop will retry
+            }
+
             _publisherTask = Task.Run(PublisherLoopAsync);
         }
 
-        public async Task WaitForFirstFrameAsync(int timeoutMs)
+        public Task WaitForFirstFrameAsync(int timeoutMs)
         {
-            await Task.WhenAny(_firstFrameTcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
+            if (_firstFrameTcs.Task.IsCompleted)
+            {
+                return Task.CompletedTask;
+            }
+
+            return Task.WhenAny(_firstFrameTcs.Task, Task.Delay(timeoutMs));
         }
 
         public SharedFrameStatusResult GetStatus()
@@ -733,6 +852,26 @@ public static class SharedFrameStreamService
 
             try
             {
+                // If Start() already published Frame #1 synchronously, wait one frame interval before tick #1
+                if (Volatile.Read(ref _framesPublished) > 0)
+                {
+                    tickIndex = 1;
+                    long firstTargetTicks = epochTicks + (long)Math.Round(intervalMs * ticksPerMs);
+                    long firstRemTicks = firstTargetTicks - Stopwatch.GetTimestamp();
+                    if (firstRemTicks > 0)
+                    {
+                        double firstRemMs = firstRemTicks / ticksPerMs;
+                        if (firstRemMs >= 3.0)
+                        {
+                            await Task.Delay(Math.Max(1, (int)(firstRemMs - 1.0)), _cts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            PrecisionTimer.WaitUntilTimestamp(firstTargetTicks);
+                        }
+                    }
+                }
+
                 while (!_cts.IsCancellationRequested)
                 {
                     long now = Stopwatch.GetTimestamp();
@@ -778,6 +917,9 @@ public static class SharedFrameStreamService
             }
         }
 
+        public (long StaticShortCircuitSkips, long UnchangedHashSkips) GetDiagnosticsForTest() =>
+            (Volatile.Read(ref _staticShortCircuitSkips), Volatile.Read(ref _unchangedHashSkips));
+
         private unsafe void CaptureAndPublishOnce()
         {
             byte* basePtr = (byte*)_basePtr;
@@ -786,15 +928,212 @@ public static class SharedFrameStreamService
                 return;
             }
 
-            Bitmap? rawBmp = null;
             bool hasTargetApp = !string.IsNullOrWhiteSpace(_app) || _pid.HasValue;
+            Process? proc = null;
+            IntPtr hwnd = IntPtr.Zero;
+            DxgiFrameLease lease = default;
+            int screenX = 0;
+            int screenY = 0;
+            string targetDisp = string.IsNullOrWhiteSpace(_display) ? "1" : _display!;
 
             if (hasTargetApp)
             {
-                var proc = _automation.ResolveApp(_app, _pid);
-                IntPtr hwnd = WindowManager.GetTargetHwnd(proc);
-                if (hwnd == IntPtr.Zero) hwnd = proc.MainWindowHandle;
-                var winBounds = _automation.GetWindowBounds(proc, null, hwnd);
+                IntPtr cached = _cachedHwnd;
+                int expectedPid = _cachedPid;
+                if (cached != IntPtr.Zero &&
+                    NativeMethods.IsWindow(cached) &&
+                    NativeMethods.GetWindowThreadProcessId(cached, out uint ownerPid) != 0 &&
+                    (expectedPid <= 0 || ownerPid == (uint)expectedPid))
+                {
+                    hwnd = cached;
+                }
+                else
+                {
+                    proc = _automation.ResolveApp(_app, _pid);
+                    _cachedPid = proc.Id;
+                    hwnd = WindowManager.GetTargetHwnd(proc);
+                    if (hwnd == IntPtr.Zero) hwnd = proc.MainWindowHandle;
+                    _cachedHwnd = hwnd;
+                }
+
+                _ = ScreenCapture.TryAcquireWindowRegionLease(
+                    hwnd,
+                    _clientOnly,
+                    _regionX,
+                    _regionY,
+                    _regionWidth,
+                    _regionHeight,
+                    fastNonBlocking: true,
+                    out lease,
+                    out screenX,
+                    out screenY);
+            }
+            else
+            {
+                _ = ScreenCapture.TryAcquireScreenRegionLease(
+                    targetDisp,
+                    _regionX,
+                    _regionY,
+                    _regionWidth,
+                    _regionHeight,
+                    fastNonBlocking: true,
+                    out lease,
+                    out screenX,
+                    out screenY);
+            }
+
+            if (lease.IsValid)
+            {
+                using (lease)
+                {
+                    int rawW = lease.RoiWidth;
+                    int rawH = lease.RoiHeight;
+                    if (rawW <= 0 || rawH <= 0)
+                    {
+                        return;
+                    }
+
+                    // Clamp dimensions against _maxSlotBytes ceiling BEFORE StaticFrameKey / hashing / copying
+                    int safeW = rawW;
+                    int safeH = rawH;
+                    long neededLeaseBytes = (long)rawW * rawH * 4L;
+                    if (neededLeaseBytes > _maxSlotBytes)
+                    {
+                        if ((long)safeW * 4L > _maxSlotBytes)
+                        {
+                            safeW = Math.Max(1, (int)(_maxSlotBytes / 4u));
+                            safeH = 1;
+                        }
+                        else
+                        {
+                            safeH = Math.Max(1, (int)(_maxSlotBytes / ((long)safeW * 4L)));
+                        }
+                    }
+
+                    if (safeW > ushort.MaxValue) safeW = ushort.MaxValue;
+                    if (safeH > ushort.MaxValue) safeH = ushort.MaxValue;
+
+                    var currentKey = new StaticFrameKey(
+                        lease.MonitorKey,
+                        lease.FrameGeneration,
+                        screenX,
+                        screenY,
+                        safeW,
+                        safeH,
+                        _coordSpace);
+
+                    ulong publishedSoFar = Volatile.Read(ref _framesPublished);
+                    if (_onlyOnChange &&
+                        publishedSoFar > 0 &&
+                        currentKey.FrameGeneration != 0 &&
+                        currentKey == _lastStaticKey)
+                    {
+                        Interlocked.Increment(ref _staticShortCircuitSkips);
+                        return;
+                    }
+
+                    // Compute FNV-1a on read-only lease.RoiPtr BEFORE toggling SlotSeq odd or touching TKSM pages
+                    ulong leaseHash = ScreenProbe.ComputeFnv1aHashBgra32Ptr(lease.RoiPtr, safeW, safeH, lease.Stride);
+                    GC.KeepAlive(lease.Buffer);
+
+                    if (_onlyOnChange &&
+                        publishedSoFar > 0 &&
+                        leaseHash == _lastHash &&
+                        safeW == _lastWidth &&
+                        safeH == _lastHeight)
+                    {
+                        _lastStaticKey = currentKey;
+                        Interlocked.Increment(ref _unchangedHashSkips);
+                        return;
+                    }
+
+                    int dstStride = safeW * 4;
+                    long frameBytes = (long)dstStride * safeH;
+                    byte writeSlot = (byte)(1 - _activeSlot);
+                    TksmHeader* hdr = (TksmHeader*)basePtr;
+                    ref ulong localSlotCounter = ref (writeSlot == 0 ? ref _slot0Seq : ref _slot1Seq);
+                    ref ulong headerSlotSeq = ref (writeSlot == 0 ? ref hdr->Slot0Seq : ref hdr->Slot1Seq);
+
+                    ulong oddSlot = localSlotCounter + 1UL;
+                    Volatile.Write(ref headerSlotSeq, oddSlot);
+                    Interlocked.MemoryBarrier();
+
+                    byte* slotPtr = basePtr + HeaderByteSize + ((long)writeSlot * _maxSlotBytes);
+                    byte* srcRoiBase = (byte*)lease.RoiPtr;
+                    int srcStride = lease.Stride;
+                    if (srcStride == dstStride)
+                    {
+                        Buffer.MemoryCopy(srcRoiBase, slotPtr, _maxSlotBytes, frameBytes);
+                    }
+                    else
+                    {
+                        for (int row = 0; row < safeH; row++)
+                        {
+                            Buffer.MemoryCopy(
+                                srcRoiBase + ((nuint)row * (nuint)srcStride),
+                                slotPtr + ((nuint)row * (nuint)dstStride),
+                                dstStride,
+                                dstStride);
+                        }
+                    }
+                    GC.KeepAlive(lease.Buffer);
+
+                    Interlocked.MemoryBarrier();
+                    localSlotCounter = oddSlot + 1UL;
+                    Volatile.Write(ref headerSlotSeq, localSlotCounter);
+
+                    ulong qpcUs = (ulong)((double)Stopwatch.GetTimestamp() * 1_000_000.0 / Stopwatch.Frequency);
+                    ulong oddGlobal = _globalSeq + 1UL;
+                    Volatile.Write(ref hdr->GlobalSeq, oddGlobal);
+                    Interlocked.MemoryBarrier();
+
+                    hdr->ActiveSlot = writeSlot;
+                    hdr->Width = (ushort)safeW;
+                    hdr->Height = (ushort)safeH;
+                    hdr->Stride = (uint)dstStride;
+                    hdr->TimestampQpcUs = qpcUs;
+                    hdr->Fnv1aHash = leaseHash;
+                    hdr->Flags = (ushort)(FlagActive | (_clientOnly ? FlagClientOnly : 0));
+
+                    Interlocked.MemoryBarrier();
+                    _globalSeq = oddGlobal + 1UL;
+                    Volatile.Write(ref hdr->GlobalSeq, _globalSeq);
+
+                    _activeSlot = writeSlot;
+                    _lastHash = leaseHash;
+                    _lastStaticKey = currentKey;
+                    Volatile.Write(ref _lastWidth, safeW);
+                    Volatile.Write(ref _lastHeight, safeH);
+                    Interlocked.Increment(ref _framesPublished);
+                    _firstFrameTcs.TrySetResult(true);
+                    return;
+                }
+            }
+
+            // Fallback GDI / PrintWindow path: reset _lastStaticKey so non-DXGI captures never skip via generation
+            _lastStaticKey = default;
+            Bitmap? rawBmp = null;
+
+            if (hasTargetApp)
+            {
+                Frame? winBounds = null;
+                if (!_clientOnly)
+                {
+                    if (hwnd != IntPtr.Zero && NativeMethods.IsCapturableWindow(hwnd, out var fastBounds) && fastBounds != null)
+                    {
+                        winBounds = fastBounds;
+                    }
+                    else if (hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(hwnd, out var wr) && wr.Right > wr.Left && wr.Bottom > wr.Top)
+                    {
+                        winBounds = new Frame(wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top);
+                    }
+                    else
+                    {
+                        proc ??= _automation.ResolveApp(_app, _pid);
+                        winBounds = _automation.GetWindowBounds(proc, null, hwnd);
+                    }
+                }
+
                 rawBmp = ScreenCapture.CaptureWindowRawBitmap(
                     winBounds,
                     hwnd,
@@ -808,7 +1147,7 @@ public static class SharedFrameStreamService
             else
             {
                 rawBmp = ScreenCapture.CaptureScreenRegionBitmap(
-                    string.IsNullOrWhiteSpace(_display) ? "1" : _display!,
+                    targetDisp,
                     _regionX,
                     _regionY,
                     _regionWidth,
@@ -847,6 +1186,19 @@ public static class SharedFrameStreamService
                         sourceBmp = croppedBmp;
                     }
 
+                    int w = sourceBmp.Width;
+                    int h = sourceBmp.Height;
+                    ulong fallbackPublished = Volatile.Read(ref _framesPublished);
+                    if (_onlyOnChange && fallbackPublished > 0 && w == _lastWidth && h == _lastHeight)
+                    {
+                        ulong preHash = ScreenCapture.ComputeBitmapFnv1aHash(sourceBmp);
+                        if (preHash == _lastHash)
+                        {
+                            Interlocked.Increment(ref _unchangedHashSkips);
+                            return;
+                        }
+                    }
+
                     byte writeSlot = (byte)(1 - _activeSlot);
                     TksmHeader* hdr = (TksmHeader*)basePtr;
                     ref ulong localSlotCounter = ref (writeSlot == 0 ? ref _slot0Seq : ref _slot1Seq);
@@ -857,14 +1209,14 @@ public static class SharedFrameStreamService
                     Interlocked.MemoryBarrier();
 
                     var slotSpan = new Span<byte>(basePtr + HeaderByteSize + ((long)writeSlot * _maxSlotBytes), (int)_maxSlotBytes);
-                    var (hash, _) = ScreenCapture.CopyBitmapBgra32AndHash(sourceBmp, slotSpan, out int w, out int h, out int stride);
+                    var (hash, _) = ScreenCapture.CopyBitmapBgra32AndHash(sourceBmp, slotSpan, out w, out h, out int stride);
 
                     Interlocked.MemoryBarrier();
                     localSlotCounter = oddSlot + 1UL;
                     Volatile.Write(ref headerSlotSeq, localSlotCounter);
 
                     if (_onlyOnChange &&
-                        Volatile.Read(ref _framesPublished) > 0 &&
+                        fallbackPublished > 0 &&
                         hash == _lastHash &&
                         w == _lastWidth &&
                         h == _lastHeight)

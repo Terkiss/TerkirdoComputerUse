@@ -1,13 +1,38 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using TerkirdoComputer.Core;
 
 namespace TerkirdoComputer.Windows;
 
+internal readonly record struct MonitorTopologyEntry(
+    int Index,
+    string DeviceName,
+    string RawDisplayName,
+    IntPtr MonitorHandle,
+    NativeMethods.RECT Bounds,
+    bool IsPrimary);
+
+internal sealed class CachedMonitorTopology
+{
+    public required int MonitorCount { get; init; }
+    public required int VirtualX { get; init; }
+    public required int VirtualY { get; init; }
+    public required int VirtualWidth { get; init; }
+    public required int VirtualHeight { get; init; }
+    public required long CapturedTimestampTicks { get; init; }
+    public required string Signature { get; init; }
+    public required MonitorTopologyEntry[] Monitors { get; init; }
+    public required DisplayDescriptor[] DisplayDescriptors { get; init; }
+}
+
 /// <summary>
 /// Zero-dependency pure C# COM VTable DirectX 11 + DXGI 1.2 Multi-Adapter Desktop Duplication engine.
-/// Supports multi-GPU topologies (e.g., dual discrete GPUs + virtual display adapters), per-output session caching,
-/// static desktop frame reuse, DWM alpha normalization, automatic session recovery, and per-monitor GDI fallback.
+/// Backed by a 3-slot lazy POH ring (<see cref="DxgiFrameSlotRing"/>), 1-pass <see cref="Vector256{T}"/>
+/// alpha normalization, 5-metric + 1,000 ms lock-free topology cache, and zero-allocation <see cref="DxgiFrameLease"/>.
 /// </summary>
 public static unsafe class DxgiCapture
 {
@@ -32,16 +57,23 @@ public static unsafe class DxgiCapture
     private const uint InitialFrameTimeoutMs = 150;
     private const uint SubsequentFrameTimeoutMs = 35;
 
+    private static readonly long TopologyCacheTtlTicks = Stopwatch.Frequency; // Exact 1,000 ms QPC TTL
+
     private static readonly Guid IID_IDXGIFactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
     private static readonly Guid IID_IDXGIOutput1 = new("00cddea8-939b-4b83-a340-a685226666cc");
     private static readonly Guid IID_ID3D11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
 
-    private static readonly object SyncRoot = new();
+    internal static readonly object SyncRoot = new();
     private static readonly Dictionary<string, OutputDuplicationSession> Sessions = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, DateTime> UnsupportedCooldownUntilUtc = new(StringComparer.OrdinalIgnoreCase);
     private static readonly TimeSpan UnsupportedRetryCooldown = TimeSpan.FromSeconds(60);
     private static DateTime _accessDeniedCooldownUntilUtc = DateTime.MinValue;
     private static string _lastTopologySignature = string.Empty;
+
+    private static CachedMonitorTopology? _cachedTopology;
+    private static long _enumDisplayMonitorsCallCount;
+
+    internal static long EnumDisplayMonitorsCallCount => Volatile.Read(ref _enumDisplayMonitorsCallCount);
 
     static DxgiCapture()
     {
@@ -166,11 +198,6 @@ public static unsafe class DxgiCapture
         public uint DepthPitch;
     }
 
-    private readonly record struct MonitorTarget(
-        string DeviceName,
-        IntPtr MonitorHandle,
-        NativeMethods.RECT Bounds);
-
     private sealed class OutputDuplicationSession : IDisposable
     {
         public required string Key { get; init; }
@@ -178,13 +205,13 @@ public static unsafe class DxgiCapture
         public required NativeMethods.RECT Bounds { get; init; }
         public required int Width { get; init; }
         public required int Height { get; init; }
+        public required DxgiFrameSlotRing SlotRing { get; init; }
         public IntPtr Device;
         public IntPtr Context;
         public IntPtr Duplication;
         public IntPtr StagingTexture;
-        public byte[]? LastBgraFrame;
 
-        public bool Matches(MonitorTarget target) =>
+        public bool Matches(in MonitorTopologyEntry target) =>
             MonitorHandle == target.MonitorHandle &&
             Bounds.Left == target.Bounds.Left &&
             Bounds.Top == target.Bounds.Top &&
@@ -197,8 +224,164 @@ public static unsafe class DxgiCapture
             ComRelease(ref StagingTexture);
             ComRelease(ref Context);
             ComRelease(ref Device);
-            LastBgraFrame = null;
+            SlotRing.DetachLocked();
         }
+    }
+
+    internal static void InvalidateTopologyCache()
+    {
+        Volatile.Write(ref _cachedTopology, null);
+    }
+
+    /// <summary>
+    /// Returns the shared lock-free monitor topology snapshot keyed by the 5-integer <c>GetSystemMetrics</c> tuple
+    /// (<c>SM_CMONITORS</c>, <c>SM_X/Y/CX/CYVIRTUALSCREEN</c>) and a 1,000 ms QPC TTL.
+    /// </summary>
+    internal static CachedMonitorTopology GetCachedTopology()
+    {
+        int cMon = NativeMethods.GetSystemMetrics(NativeMethods.SM_CMONITORS);
+        int vX = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+        int vY = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+        int vW = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
+        int vH = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+        long nowTicks = Stopwatch.GetTimestamp();
+
+        var cached = Volatile.Read(ref _cachedTopology);
+        if (cached != null &&
+            cached.MonitorCount == cMon &&
+            cached.VirtualX == vX &&
+            cached.VirtualY == vY &&
+            cached.VirtualWidth == vW &&
+            cached.VirtualHeight == vH &&
+            (ulong)(nowTicks - cached.CapturedTimestampTicks) < (ulong)TopologyCacheTtlTicks)
+        {
+            return cached;
+        }
+
+        return RefreshTopologyCache(cMon, vX, vY, vW, vH);
+    }
+
+    private static CachedMonitorTopology RefreshTopologyCache(int cMon, int vX, int vY, int vW, int vH)
+    {
+        Interlocked.Increment(ref _enumDisplayMonitorsCallCount);
+
+        var rawItems = new List<(bool IsPrimary, string RawName, string TrimName, IntPtr Handle, NativeMethods.RECT Bounds)>(Math.Max(1, cMon));
+        int enumCount = 0;
+
+        NativeMethods.MonitorEnumProc proc = (IntPtr hMonitor, IntPtr hdcMonitor, ref NativeMethods.RECT lprcMonitor, IntPtr dwData) =>
+        {
+            var mi = new NativeMethods.MONITORINFOEX
+            {
+                cbSize = Marshal.SizeOf<NativeMethods.MONITORINFOEX>()
+            };
+            if (NativeMethods.GetMonitorInfo(hMonitor, ref mi))
+            {
+                enumCount++;
+                bool isPrimary = (mi.dwFlags & NativeMethods.MONITORINFOF_PRIMARY) != 0;
+                string rawName = string.IsNullOrWhiteSpace(mi.szDevice) ? $"DISPLAY{enumCount}" : mi.szDevice;
+                string trimName = string.IsNullOrWhiteSpace(mi.szDevice) ? $"DISPLAY{enumCount}" : mi.szDevice.Trim();
+                rawItems.Add((isPrimary, rawName, trimName, hMonitor, mi.rcMonitor));
+            }
+            return true;
+        };
+
+        NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
+
+        long capturedAt = Stopwatch.GetTimestamp();
+
+        if (rawItems.Count == 0)
+        {
+            int fallbackW = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSCREEN);
+            int fallbackH = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSCREEN);
+            int safeW = fallbackW > 0 ? fallbackW : 1920;
+            int safeH = fallbackH > 0 ? fallbackH : 1080;
+
+            var emptySnapshot = new CachedMonitorTopology
+            {
+                MonitorCount = cMon,
+                VirtualX = vX,
+                VirtualY = vY,
+                VirtualWidth = vW,
+                VirtualHeight = vH,
+                CapturedTimestampTicks = capturedAt,
+                Signature = "0",
+                Monitors = [],
+                DisplayDescriptors =
+                [
+                    new DisplayDescriptor
+                    {
+                        Index = 1,
+                        Name = "DISPLAY1",
+                        IsPrimary = true,
+                        Bounds = new Frame(0, 0, safeW, safeH)
+                    }
+                ]
+            };
+
+            Volatile.Write(ref _cachedTopology, emptySnapshot);
+            return emptySnapshot;
+        }
+
+        // Primary display MUST be first in the returned list
+        var ordered = rawItems
+            .OrderByDescending(x => x.IsPrimary)
+            .ToArray();
+
+        var descriptors = new DisplayDescriptor[ordered.Length];
+        var validMonitors = new List<MonitorTopologyEntry>(ordered.Length);
+        var sigBuilder = new System.Text.StringBuilder(ordered.Length * 48);
+        sigBuilder.Append(ordered.Length);
+
+        for (int i = 0; i < ordered.Length; i++)
+        {
+            var item = ordered[i];
+            int idx = i + 1;
+            int w = item.Bounds.Right - item.Bounds.Left;
+            int h = item.Bounds.Bottom - item.Bounds.Top;
+
+            descriptors[i] = new DisplayDescriptor
+            {
+                Index = idx,
+                Name = item.RawName,
+                IsPrimary = item.IsPrimary,
+                Bounds = new Frame(item.Bounds.Left, item.Bounds.Top, w, h)
+            };
+
+            if (w > 0 && h > 0)
+            {
+                validMonitors.Add(new MonitorTopologyEntry(
+                    idx,
+                    item.TrimName,
+                    item.RawName,
+                    item.Handle,
+                    item.Bounds,
+                    item.IsPrimary));
+
+                sigBuilder.Append('|')
+                    .Append(item.TrimName)
+                    .Append(':')
+                    .Append(item.Bounds.Left).Append(',')
+                    .Append(item.Bounds.Top).Append(',')
+                    .Append(item.Bounds.Right).Append(',')
+                    .Append(item.Bounds.Bottom);
+            }
+        }
+
+        var snapshot = new CachedMonitorTopology
+        {
+            MonitorCount = cMon,
+            VirtualX = vX,
+            VirtualY = vY,
+            VirtualWidth = vW,
+            VirtualHeight = vH,
+            CapturedTimestampTicks = capturedAt,
+            Signature = sigBuilder.ToString(),
+            Monitors = validMonitors.ToArray(),
+            DisplayDescriptors = descriptors
+        };
+
+        Volatile.Write(ref _cachedTopology, snapshot);
+        return snapshot;
     }
 
     public static bool IsDisabledByEnvironment()
@@ -224,23 +407,23 @@ public static unsafe class DxgiCapture
 
         try
         {
-            var monitors = EnumerateDesktopMonitors();
-            if (monitors.Count == 0)
+            var topology = GetCachedTopology();
+            if (topology.Monitors.Length == 0)
             {
                 return false;
             }
 
             lock (SyncRoot)
             {
-                RefreshTopologyStateLocked(monitors);
+                RefreshTopologyStateLocked(topology);
                 if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
                 {
                     return false;
                 }
 
-                foreach (var monitor in monitors)
+                for (int i = 0; i < topology.Monitors.Length; i++)
                 {
-                    var session = GetOrCreateSessionLocked(monitor, ignoreCooldown: true);
+                    var session = GetOrCreateSessionLocked(in topology.Monitors[i], ignoreCooldown: true);
                     if (session != null)
                     {
                         return true;
@@ -261,9 +444,334 @@ public static unsafe class DxgiCapture
     }
 
     /// <summary>
+    /// Resolves the attached monitor having maximum intersection area with <paramref name="hwnd"/>
+    /// (falling back to <c>MonitorFromWindow(MONITOR_DEFAULTTONEAREST)</c> if the window is currently minimized).
+    /// </summary>
+    internal static bool TryResolveDominantMonitorForWindow(IntPtr hwnd, out MonitorTopologyEntry monitor)
+    {
+        monitor = default;
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd))
+        {
+            return false;
+        }
+
+        var topology = GetCachedTopology();
+        var monitors = topology.Monitors;
+        if (monitors.Length == 0)
+        {
+            return false;
+        }
+
+        if (!NativeMethods.IsIconic(hwnd) &&
+            NativeMethods.GetWindowRect(hwnd, out var winRect) &&
+            winRect.Right > winRect.Left &&
+            winRect.Bottom > winRect.Top)
+        {
+            long bestArea = 0;
+            int bestIdx = -1;
+
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                ref readonly var mon = ref monitors[i];
+                int il = Math.Max(winRect.Left, mon.Bounds.Left);
+                int it = Math.Max(winRect.Top, mon.Bounds.Top);
+                int ir = Math.Min(winRect.Right, mon.Bounds.Right);
+                int ib = Math.Min(winRect.Bottom, mon.Bounds.Bottom);
+                if (ir > il && ib > it)
+                {
+                    long area = (long)(ir - il) * (ib - it);
+                    if (area > bestArea)
+                    {
+                        bestArea = area;
+                        bestIdx = i;
+                    }
+                }
+            }
+
+            if (bestIdx >= 0)
+            {
+                monitor = monitors[bestIdx];
+                return true;
+            }
+        }
+
+        IntPtr hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (hMon != IntPtr.Zero)
+        {
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                if (monitors[i].MonitorHandle == hMon)
+                {
+                    monitor = monitors[i];
+                    return true;
+                }
+            }
+        }
+
+        monitor = monitors[0];
+        return true;
+    }
+
+    private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    internal static bool TryResolveMonitorByDisplay(string? display, out MonitorTopologyEntry monitor)
+    {
+        monitor = default;
+        var topology = GetCachedTopology();
+        var monitors = topology.Monitors;
+        if (monitors.Length == 0)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(display) || string.Equals(display.Trim(), "all", StringComparison.OrdinalIgnoreCase))
+        {
+            monitor = monitors[0];
+            return true;
+        }
+
+        string norm = display.Trim();
+        if (int.TryParse(norm, out int dispIdx))
+        {
+            for (int i = 0; i < monitors.Length; i++)
+            {
+                if (monitors[i].Index == dispIdx)
+                {
+                    monitor = monitors[i];
+                    return true;
+                }
+            }
+        }
+
+        for (int i = 0; i < monitors.Length; i++)
+        {
+            if (string.Equals(monitors[i].DeviceName, norm, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(monitors[i].RawDisplayName, norm, StringComparison.OrdinalIgnoreCase))
+            {
+                monitor = monitors[i];
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TrySampleMonitorSurfaceBaseline(in MonitorTopologyEntry monitor, out long preSurfaceGen)
+    {
+        preSurfaceGen = 0;
+        if (IsDisabledByEnvironment())
+        {
+            return false;
+        }
+
+        var topology = GetCachedTopology();
+        lock (SyncRoot)
+        {
+            RefreshTopologyStateLocked(topology);
+            if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
+            {
+                return false;
+            }
+
+            var session = GetOrCreateSessionLocked(in monitor, ignoreCooldown: false);
+            if (session == null)
+            {
+                return false;
+            }
+
+            // Non-blocking 0ms drain of any already-queued pre-focus desktop frame so post-focus pump only counts new frames
+            _ = TryPumpSingleSurfaceSliceLocked(session, 0u);
+            preSurfaceGen = session.SlotRing.SurfaceFrameGeneration;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Actively pumps <c>IDXGIOutputDuplication::AcquireNextFrame</c> for at most <paramref name="timeoutMs"/> (&lt;= 16ms)
+    /// under <see cref="SyncRoot"/> and releases <see cref="SyncRoot"/> immediately on return.
+    /// Increments <see cref="DxgiFrameSlotRing.SurfaceFrameGeneration"/> ONLY when <c>LastPresentTime &gt; 0</c>.
+    /// </summary>
+    internal static bool TryPumpMonitorSurfaceGeneration(string monitorKey, uint timeoutMs, out long currentSurfaceGen)
+    {
+        currentSurfaceGen = 0;
+        if (IsDisabledByEnvironment() || string.IsNullOrWhiteSpace(monitorKey))
+        {
+            return false;
+        }
+
+        var topology = GetCachedTopology();
+        var monitors = topology.Monitors;
+        int matchedIndex = -1;
+        for (int i = 0; i < monitors.Length; i++)
+        {
+            if (string.Equals(monitors[i].DeviceName, monitorKey, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedIndex = i;
+                break;
+            }
+        }
+
+        if (matchedIndex < 0)
+        {
+            return false;
+        }
+
+        uint clampedTimeout = Math.Clamp(timeoutMs, 0u, 16u);
+        ref readonly var targetMon = ref monitors[matchedIndex];
+
+        lock (SyncRoot)
+        {
+            RefreshTopologyStateLocked(topology);
+            if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
+            {
+                return false;
+            }
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                var session = GetOrCreateSessionLocked(in targetMon, ignoreCooldown: attempt > 0);
+                if (session == null)
+                {
+                    return false;
+                }
+
+                var status = TryPumpSingleSurfaceSliceLocked(session, clampedTimeout);
+                if (status == FrameCaptureStatus.SessionLost)
+                {
+                    InvalidateTopologyCache();
+                    RemoveAndDisposeSessionLocked(targetMon.DeviceName);
+                    continue;
+                }
+
+                if (status == FrameCaptureStatus.Failed)
+                {
+                    return false;
+                }
+
+                currentSurfaceGen = session.SlotRing.SurfaceFrameGeneration;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Acquires a zero-allocation POH <see cref="DxgiFrameLease"/> if and only if <c>[screenX, screenY, screenX + width, screenY + height]</c>
+    /// lies 100% within a single attached DXGI monitor's bounds (4-edge containment) and, when <paramref name="targetHwnd"/>
+    /// is non-zero, is unoccluded in Z-order and not DWM-cloaked.
+    /// </summary>
+    internal static bool TryAcquireRegionLease(
+        int screenX,
+        int screenY,
+        int width,
+        int height,
+        IntPtr targetHwnd,
+        uint? subsequentTimeoutOverrideMs,
+        out DxgiFrameLease lease)
+    {
+        lease = default;
+        if (width <= 0 || height <= 0 || IsDisabledByEnvironment())
+        {
+            return false;
+        }
+
+        long reqRight = (long)screenX + width;
+        long reqBottom = (long)screenY + height;
+        if (reqRight > int.MaxValue || reqBottom > int.MaxValue)
+        {
+            return false;
+        }
+
+        if (targetHwnd != IntPtr.Zero && (!NativeMethods.IsWindow(targetHwnd) || NativeMethods.IsIconic(targetHwnd)))
+        {
+            return false;
+        }
+
+        var topology = GetCachedTopology();
+        var monitors = topology.Monitors;
+        if (monitors.Length == 0)
+        {
+            return false;
+        }
+
+        int matchedIndex = -1;
+        for (int i = 0; i < monitors.Length; i++)
+        {
+            ref readonly var mon = ref monitors[i];
+            if (screenX >= mon.Bounds.Left &&
+                screenY >= mon.Bounds.Top &&
+                reqRight <= mon.Bounds.Right &&
+                reqBottom <= mon.Bounds.Bottom)
+            {
+                matchedIndex = i;
+                break;
+            }
+        }
+
+        if (matchedIndex < 0)
+        {
+            return false;
+        }
+
+        ref readonly var targetMonitor = ref monitors[matchedIndex];
+
+        // On 0ms fast-nonblocking polls, avoid redundant Z-order + DwmGetWindowAttribute(DWMWA_CLOAKED) IPC walks
+        // when this monitor is already in unsupported/access-denied DXGI cooldown and has no live session.
+        if (subsequentTimeoutOverrideMs is 0u)
+        {
+            lock (SyncRoot)
+            {
+                RefreshTopologyStateLocked(topology);
+                if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
+                {
+                    return false;
+                }
+
+                if (!Sessions.ContainsKey(targetMonitor.DeviceName) &&
+                    UnsupportedCooldownUntilUtc.TryGetValue(targetMonitor.DeviceName, out var cdUntil) &&
+                    DateTime.UtcNow < cdUntil)
+                {
+                    return false;
+                }
+            }
+        }
+
+        if (targetHwnd != IntPtr.Zero)
+        {
+            if (!ScreenCapture.IsRectUnoccludedInZOrder(targetHwnd, screenX, screenY, (int)reqRight, (int)reqBottom) ||
+                NativeMethods.IsCloaked(targetHwnd))
+            {
+                return false;
+            }
+        }
+
+        lock (SyncRoot)
+        {
+            RefreshTopologyStateLocked(topology);
+            if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
+            {
+                return false;
+            }
+
+            if (!TryCaptureMonitorSlotLocked(in targetMonitor, subsequentTimeoutOverrideMs, out var session) || session == null)
+            {
+                return false;
+            }
+
+            int roiX = screenX - session.Bounds.Left;
+            int roiY = screenY - session.Bounds.Top;
+            return session.SlotRing.TryAcquireLeaseLocked(roiX, roiY, width, height, out lease);
+        }
+    }
+
+    /// <summary>
     /// Captures an arbitrary virtual-screen rectangle (single monitor, multi-monitor virtual desktop, or window bounds)
     /// using DXGI Desktop Duplication for all supported GPU outputs and per-subrect GDI fallback for virtual adapters.
-    /// Returns true when at least one intersecting monitor sub-region was captured via DXGI.
+    /// Blits from reference-counted POH slots strictly outside <see cref="SyncRoot"/>.
     /// </summary>
     public static bool TryCaptureRegion(
         int x,
@@ -279,29 +787,92 @@ public static unsafe class DxgiCapture
             return false;
         }
 
-        var monitors = EnumerateDesktopMonitors();
-        if (monitors.Count == 0)
+        long reqRightLong = (long)x + width;
+        long reqBottomLong = (long)y + height;
+        if (reqRightLong > int.MaxValue || reqBottomLong > int.MaxValue)
         {
             return false;
         }
 
-        lock (SyncRoot)
+        var topology = GetCachedTopology();
+        var monitors = topology.Monitors;
+        if (monitors.Length == 0)
         {
-            RefreshTopologyStateLocked(monitors);
-            if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
-            {
-                return false;
-            }
+            return false;
         }
 
         int reqLeft = x;
         int reqTop = y;
-        int reqRight = x + width;
-        int reqBottom = y + height;
+        int reqRight = (int)reqRightLong;
+        int reqBottom = (int)reqBottomLong;
 
-        var intersecting = new List<(MonitorTarget Monitor, NativeMethods.RECT Intersection)>();
-        foreach (var mon in monitors)
+        // Fast path: single-monitor 4-edge containment blits via stack DxgiFrameLease completely outside SyncRoot
+        for (int i = 0; i < monitors.Length; i++)
         {
+            ref readonly var mon = ref monitors[i];
+            if (reqLeft >= mon.Bounds.Left &&
+                reqTop >= mon.Bounds.Top &&
+                reqRight <= mon.Bounds.Right &&
+                reqBottom <= mon.Bounds.Bottom)
+            {
+                DxgiFrameLease singleLease = default;
+                bool singleAcquired = false;
+                lock (SyncRoot)
+                {
+                    RefreshTopologyStateLocked(topology);
+                    if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
+                    {
+                        return false;
+                    }
+
+                    if (TryCaptureMonitorSlotLocked(in mon, subsequentTimeoutOverrideMs, out var session) && session != null)
+                    {
+                        singleAcquired = session.SlotRing.TryAcquireLeaseLocked(
+                            reqLeft - session.Bounds.Left,
+                            reqTop - session.Bounds.Top,
+                            width,
+                            height,
+                            out singleLease);
+                    }
+                }
+
+                if (!singleAcquired)
+                {
+                    return false;
+                }
+
+                using (singleLease)
+                {
+                    var singleBmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        BlitFromPinnedPointer(
+                            singleLease.RoiPtr,
+                            singleLease.Stride,
+                            singleBmp,
+                            dstX: 0,
+                            dstY: 0,
+                            copyWidth: width,
+                            copyHeight: height);
+                        GC.KeepAlive(singleLease.Buffer);
+                        bitmap = singleBmp;
+                        return true;
+                    }
+                    catch
+                    {
+                        singleBmp.Dispose();
+                        bitmap = null;
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Multi-monitor or partial virtual-screen intersection path
+        var intersecting = new List<(MonitorTopologyEntry Monitor, NativeMethods.RECT Intersection)>(monitors.Length);
+        for (int i = 0; i < monitors.Length; i++)
+        {
+            var mon = monitors[i];
             int il = Math.Max(reqLeft, mon.Bounds.Left);
             int it = Math.Max(reqTop, mon.Bounds.Top);
             int ir = Math.Min(reqRight, mon.Bounds.Right);
@@ -323,45 +894,26 @@ public static unsafe class DxgiCapture
             return false;
         }
 
-        var resultBitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        bool coversFullTarget = intersecting.Count == 1 &&
-                                (intersecting[0].Intersection.Right - intersecting[0].Intersection.Left) == width &&
-                                (intersecting[0].Intersection.Bottom - intersecting[0].Intersection.Top) == height;
-        if (!coversFullTarget)
-        {
-            using var clearGraphics = Graphics.FromImage(resultBitmap);
-            clearGraphics.Clear(Color.Black);
-        }
-
-        bool anyDxgiCaptured = false;
+        var leasedSlices = new List<(DxgiFrameSlot Slot, NativeMethods.RECT MonitorBounds, NativeMethods.RECT Intersection)>(intersecting.Count);
         var gdiFallbackRects = new List<NativeMethods.RECT>();
 
         try
         {
             lock (SyncRoot)
             {
+                RefreshTopologyStateLocked(topology);
+                if (DateTime.UtcNow < _accessDeniedCooldownUntilUtc)
+                {
+                    return false;
+                }
+
                 foreach (var (monitor, inter) in intersecting)
                 {
-                    if (TryCaptureMonitorFrameLocked(
-                            monitor,
-                            out byte[]? bgraFrame,
-                            out int monWidth,
-                            out int monHeight,
-                            subsequentTimeoutOverrideMs) &&
-                        bgraFrame != null)
+                    if (TryCaptureMonitorSlotLocked(in monitor, subsequentTimeoutOverrideMs, out var session) &&
+                        session?.SlotRing.ActiveSlot is { } activeSlot)
                     {
-                        BlitBgraSubregion(
-                            bgraFrame,
-                            monWidth,
-                            monHeight,
-                            srcX: inter.Left - monitor.Bounds.Left,
-                            srcY: inter.Top - monitor.Bounds.Top,
-                            resultBitmap,
-                            dstX: inter.Left - reqLeft,
-                            dstY: inter.Top - reqTop,
-                            copyWidth: inter.Right - inter.Left,
-                            copyHeight: inter.Bottom - inter.Top);
-                        anyDxgiCaptured = true;
+                        activeSlot.AddRef();
+                        leasedSlices.Add((activeSlot, session.Bounds, inter));
                     }
                     else
                     {
@@ -370,39 +922,79 @@ public static unsafe class DxgiCapture
                 }
             }
 
-            if (!anyDxgiCaptured)
+            if (leasedSlices.Count == 0)
             {
-                resultBitmap.Dispose();
                 return false;
             }
 
-            // Fill any virtual display adapter (e.g. Parsec) or cold-timeout sub-rectangles via GDI CopyFromScreen
-            if (gdiFallbackRects.Count > 0)
+            var resultBitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            try
             {
-                using var graphics = Graphics.FromImage(resultBitmap);
-                foreach (var inter in gdiFallbackRects)
+                bool coversFullTarget = intersecting.Count == 1 &&
+                                        (intersecting[0].Intersection.Right - intersecting[0].Intersection.Left) == width &&
+                                        (intersecting[0].Intersection.Bottom - intersecting[0].Intersection.Top) == height;
+                if (!coversFullTarget)
                 {
+                    using var clearGraphics = Graphics.FromImage(resultBitmap);
+                    clearGraphics.Clear(Color.Black);
+                }
+
+                foreach (var (slot, monBounds, inter) in leasedSlices)
+                {
+                    int srcX = inter.Left - monBounds.Left;
+                    int srcY = inter.Top - monBounds.Top;
                     int copyW = inter.Right - inter.Left;
                     int copyH = inter.Bottom - inter.Top;
-                    int dstX = inter.Left - reqLeft;
-                    int dstY = inter.Top - reqTop;
-                    graphics.CopyFromScreen(inter.Left, inter.Top, dstX, dstY, new Size(copyW, copyH), CopyPixelOperation.SourceCopy);
+                    if (srcX >= 0 && srcY >= 0 && srcX + copyW <= slot.Width && srcY + copyH <= slot.Height)
+                    {
+                        nint slicePtr = slot.BasePtr + (nint)(((long)srcY * slot.Stride) + ((long)srcX * 4L));
+                        BlitFromPinnedPointer(
+                            slicePtr,
+                            slot.Stride,
+                            resultBitmap,
+                            dstX: inter.Left - reqLeft,
+                            dstY: inter.Top - reqTop,
+                            copyWidth: copyW,
+                            copyHeight: copyH);
+                        GC.KeepAlive(slot.Buffer);
+                    }
                 }
-            }
 
-            bitmap = resultBitmap;
-            return true;
+                if (gdiFallbackRects.Count > 0)
+                {
+                    using var graphics = Graphics.FromImage(resultBitmap);
+                    foreach (var inter in gdiFallbackRects)
+                    {
+                        int copyW = inter.Right - inter.Left;
+                        int copyH = inter.Bottom - inter.Top;
+                        int dstX = inter.Left - reqLeft;
+                        int dstY = inter.Top - reqTop;
+                        graphics.CopyFromScreen(inter.Left, inter.Top, dstX, dstY, new Size(copyW, copyH), CopyPixelOperation.SourceCopy);
+                    }
+                }
+
+                bitmap = resultBitmap;
+                return true;
+            }
+            catch
+            {
+                resultBitmap.Dispose();
+                bitmap = null;
+                return false;
+            }
         }
-        catch
+        finally
         {
-            resultBitmap.Dispose();
-            bitmap = null;
-            return false;
+            for (int i = 0; i < leasedSlices.Count; i++)
+            {
+                leasedSlices[i].Slot.ReleaseRef();
+            }
         }
     }
 
     public static void DisposeAllSessions()
     {
+        InvalidateTopologyCache();
         lock (SyncRoot)
         {
             foreach (var session in Sessions.Values)
@@ -416,61 +1008,118 @@ public static unsafe class DxgiCapture
         }
     }
 
-    private static void RefreshTopologyStateLocked(List<MonitorTarget> monitors)
+    /// <summary>
+    /// 1-pass staging-to-POH copy and forced <c>0xFF</c> alpha normalization using <see cref="Vector256{T}"/> AVX2/SIMD
+    /// (8 pixels per 32-byte vector) with scalar <c>ulong</c>/<c>uint</c> tail. Never reads row padding beyond <c>width * 4</c>.
+    /// </summary>
+    internal static void CopyStagingRowsNormalizeAlpha(
+        nint srcBase,
+        uint srcRowPitch,
+        nint dstBase,
+        int width,
+        int height,
+        bool allowSimd = true)
     {
-        var sb = new System.Text.StringBuilder(monitors.Count * 48);
-        sb.Append(monitors.Count);
-        foreach (var mon in monitors)
+        if (width <= 0 || height <= 0)
         {
-            sb.Append('|')
-              .Append(mon.DeviceName)
-              .Append(':')
-              .Append(mon.Bounds.Left).Append(',')
-              .Append(mon.Bounds.Top).Append(',')
-              .Append(mon.Bounds.Right).Append(',')
-              .Append(mon.Bounds.Bottom);
+            return;
         }
 
-        string signature = sb.ToString();
-        if (!string.Equals(_lastTopologySignature, signature, StringComparison.Ordinal))
+        int dstStride = checked(width * 4);
+        if (srcRowPitch < (uint)dstStride)
         {
-            _lastTopologySignature = signature;
+            throw new ArgumentOutOfRangeException(nameof(srcRowPitch), "Source RowPitch cannot be smaller than destination stride.");
+        }
+
+        byte* pSrcBase = (byte*)srcBase;
+        byte* pDstBase = (byte*)dstBase;
+        bool useSimd = allowSimd && Vector256.IsHardwareAccelerated && BitConverter.IsLittleEndian;
+        Vector256<byte> alphaMask = Vector256.Create(0xFF000000u).AsByte();
+
+        for (int row = 0; row < height; row++)
+        {
+            byte* srcRow = pSrcBase + ((nuint)row * srcRowPitch);
+            byte* dstRow = pDstBase + ((nuint)row * (nuint)dstStride);
+            int x = 0;
+
+            if (useSimd)
+            {
+                for (; x + 32 <= dstStride; x += 32)
+                {
+                    Vector256<byte> vec = Vector256.LoadUnsafe(ref srcRow[x]);
+                    Vector256.StoreUnsafe(Vector256.BitwiseOr(vec, alphaMask), ref dstRow[x]);
+                }
+            }
+
+            if (BitConverter.IsLittleEndian)
+            {
+                for (; x + 8 <= dstStride; x += 8)
+                {
+                    ulong pair = Unsafe.ReadUnaligned<ulong>(srcRow + x);
+                    Unsafe.WriteUnaligned(dstRow + x, pair | 0xFF000000_FF000000UL);
+                }
+
+                for (; x + 4 <= dstStride; x += 4)
+                {
+                    uint px = Unsafe.ReadUnaligned<uint>(srcRow + x);
+                    Unsafe.WriteUnaligned(dstRow + x, px | 0xFF000000u);
+                }
+            }
+            else
+            {
+                for (; x + 4 <= dstStride; x += 4)
+                {
+                    dstRow[x] = srcRow[x];
+                    dstRow[x + 1] = srcRow[x + 1];
+                    dstRow[x + 2] = srcRow[x + 2];
+                    dstRow[x + 3] = 0xFF;
+                }
+            }
+        }
+    }
+
+    private static void RefreshTopologyStateLocked(CachedMonitorTopology topology)
+    {
+        if (!string.Equals(_lastTopologySignature, topology.Signature, StringComparison.Ordinal))
+        {
+            _lastTopologySignature = topology.Signature;
             UnsupportedCooldownUntilUtc.Clear();
             _accessDeniedCooldownUntilUtc = DateTime.MinValue;
         }
     }
 
-    private static bool TryCaptureMonitorFrameLocked(
-        MonitorTarget monitor,
-        out byte[]? bgraFrame,
-        out int monWidth,
-        out int monHeight,
-        uint? subsequentTimeoutOverrideMs = null)
+    private static bool TryCaptureMonitorSlotLocked(
+        in MonitorTopologyEntry monitor,
+        uint? subsequentTimeoutOverrideMs,
+        out OutputDuplicationSession? activeSession)
     {
-        bgraFrame = null;
-        monWidth = monitor.Bounds.Right - monitor.Bounds.Left;
-        monHeight = monitor.Bounds.Bottom - monitor.Bounds.Top;
+        activeSession = null;
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            var session = GetOrCreateSessionLocked(monitor, ignoreCooldown: attempt > 0);
+            // Never bypass unsupported/access cooldown on 0ms fast-nonblocking polls so 120Hz loops never thrash D3D11 device creation
+            bool bypassCooldown = attempt > 0 && subsequentTimeoutOverrideMs is not 0u;
+            var session = GetOrCreateSessionLocked(in monitor, ignoreCooldown: bypassCooldown);
             if (session == null)
             {
                 return false;
             }
 
             var status = AcquireOrReuseFrameLocked(session, subsequentTimeoutOverrideMs);
-            if (status == FrameCaptureStatus.Success && session.LastBgraFrame != null)
+            if (status == FrameCaptureStatus.Success && session.SlotRing.ActiveSlot != null)
             {
-                bgraFrame = session.LastBgraFrame;
-                monWidth = session.Width;
-                monHeight = session.Height;
+                activeSession = session;
                 return true;
             }
 
             if (status == FrameCaptureStatus.SessionLost)
             {
+                InvalidateTopologyCache();
                 RemoveAndDisposeSessionLocked(monitor.DeviceName);
+                if (subsequentTimeoutOverrideMs is 0u)
+                {
+                    return false;
+                }
                 continue;
             }
 
@@ -493,20 +1142,28 @@ public static unsafe class DxgiCapture
         OutputDuplicationSession session,
         uint? subsequentTimeoutOverrideMs = null)
     {
-        bool isCold = session.LastBgraFrame == null;
+        bool isCold = session.SlotRing.ActiveSlot == null;
         uint timeoutMs = isCold
-            ? InitialFrameTimeoutMs
+            ? (subsequentTimeoutOverrideMs.HasValue
+                ? Math.Min(InitialFrameTimeoutMs, subsequentTimeoutOverrideMs.Value)
+                : InitialFrameTimeoutMs)
             : (subsequentTimeoutOverrideMs ?? SubsequentFrameTimeoutMs);
 
-        // Allow up to 2 iterations in case the first returned frame is a cursor-only metadata update (LastPresentTime == 0)
+        // Allow up to 2 iterations in case the first returned frame is a cursor-only metadata update (LastPresentTime == 0);
+        // when subsequentTimeoutOverrideMs == 0u (fastNonBlocking), keep pass 1 non-blocking (0u) as well so 120Hz loops never stall.
         for (int pass = 0; pass < 2; pass++)
         {
-            uint effectiveTimeout = pass == 0 ? timeoutMs : (subsequentTimeoutOverrideMs ?? 15u);
+            uint fallbackPassTimeout = isCold ? 35u : 15u;
+            uint effectiveTimeout = pass == 0
+                ? timeoutMs
+                : (subsequentTimeoutOverrideMs.HasValue
+                    ? Math.Min(fallbackPassTimeout, subsequentTimeoutOverrideMs.Value)
+                    : fallbackPassTimeout);
             int hr = DuplicationAcquireNextFrame(session.Duplication, effectiveTimeout, out var frameInfo, out IntPtr desktopResource);
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT)
             {
-                return session.LastBgraFrame != null
+                return session.SlotRing.ActiveSlot != null
                     ? FrameCaptureStatus.Success
                     : FrameCaptureStatus.ColdWaitTimeout;
             }
@@ -572,13 +1229,17 @@ public static unsafe class DxgiCapture
 
             if (copied)
             {
-                if (!ReadStagingTextureIntoBufferLocked(session, requireNonZeroWhenColdCursorOnly: isCold && cursorOnly))
+                bool isSurfaceCommit = frameInfo.LastPresentTime > 0;
+                if (!ReadStagingTextureIntoSlotLocked(
+                        session,
+                        requireNonZeroWhenColdCursorOnly: isCold && cursorOnly,
+                        isSurfaceUpdate: isSurfaceCommit))
                 {
                     if (isCold && cursorOnly && pass == 0)
                     {
                         continue;
                     }
-                    return session.LastBgraFrame != null ? FrameCaptureStatus.Success : FrameCaptureStatus.ColdWaitTimeout;
+                    return session.SlotRing.ActiveSlot != null ? FrameCaptureStatus.Success : FrameCaptureStatus.ColdWaitTimeout;
                 }
                 return FrameCaptureStatus.Success;
             }
@@ -588,17 +1249,96 @@ public static unsafe class DxgiCapture
                 continue;
             }
 
-            return session.LastBgraFrame != null
+            return session.SlotRing.ActiveSlot != null
                 ? FrameCaptureStatus.Success
                 : FrameCaptureStatus.ColdWaitTimeout;
         }
 
-        return session.LastBgraFrame != null
+        return session.SlotRing.ActiveSlot != null
             ? FrameCaptureStatus.Success
             : FrameCaptureStatus.ColdWaitTimeout;
     }
 
-    private static bool ReadStagingTextureIntoBufferLocked(OutputDuplicationSession session, bool requireNonZeroWhenColdCursorOnly)
+    private static FrameCaptureStatus TryPumpSingleSurfaceSliceLocked(
+        OutputDuplicationSession session,
+        uint timeoutMs)
+    {
+        int hr = DuplicationAcquireNextFrame(session.Duplication, timeoutMs, out var frameInfo, out IntPtr desktopResource);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+        {
+            return FrameCaptureStatus.Success;
+        }
+
+        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL)
+        {
+            ComRelease(ref desktopResource);
+            return FrameCaptureStatus.SessionLost;
+        }
+
+        if (hr < 0)
+        {
+            ComRelease(ref desktopResource);
+            return FrameCaptureStatus.Failed;
+        }
+
+        bool copied = false;
+        bool isSurfaceUpdate = frameInfo.LastPresentTime > 0;
+        bool mismatchOrInvalid = false;
+
+        try
+        {
+            if (desktopResource != IntPtr.Zero && isSurfaceUpdate)
+            {
+                int qiHr = ComQueryInterface(desktopResource, in IID_ID3D11Texture2D, out IntPtr gpuTexture);
+                if (qiHr >= 0 && gpuTexture != IntPtr.Zero)
+                {
+                    try
+                    {
+                        Texture2DGetDesc(gpuTexture, out var texDesc);
+                        if (texDesc.Width != (uint)session.Width || texDesc.Height != (uint)session.Height)
+                        {
+                            mismatchOrInvalid = true;
+                        }
+                        else if (texDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+                        {
+                            ContextCopyResource(session.Context, session.StagingTexture, gpuTexture);
+                            copied = true;
+                        }
+                        else
+                        {
+                            return FrameCaptureStatus.Failed;
+                        }
+                    }
+                    finally
+                    {
+                        ComRelease(ref gpuTexture);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ComRelease(ref desktopResource);
+            _ = DuplicationReleaseFrame(session.Duplication);
+        }
+
+        if (mismatchOrInvalid)
+        {
+            return FrameCaptureStatus.SessionLost;
+        }
+
+        if (copied)
+        {
+            _ = ReadStagingTextureIntoSlotLocked(session, requireNonZeroWhenColdCursorOnly: false, isSurfaceUpdate: true);
+        }
+
+        return FrameCaptureStatus.Success;
+    }
+
+    private static bool ReadStagingTextureIntoSlotLocked(
+        OutputDuplicationSession session,
+        bool requireNonZeroWhenColdCursorOnly,
+        bool isSurfaceUpdate = true)
     {
         int mapHr = ContextMap(session.Context, session.StagingTexture, 0, D3D11_MAP_READ, 0, out var mapped);
         if (mapHr < 0 || mapped.pData == IntPtr.Zero)
@@ -615,7 +1355,6 @@ public static unsafe class DxgiCapture
             {
                 return false;
             }
-            int requiredLength = dstStride * height;
 
             if (requireNonZeroWhenColdCursorOnly)
             {
@@ -625,7 +1364,7 @@ public static unsafe class DxgiCapture
                 int stepX = Math.Max(1, width / 16);
                 for (int py = 0; py < height && !hasAnyColor; py += stepY)
                 {
-                    byte* row = probeBase + (nuint)py * mapped.RowPitch;
+                    byte* row = probeBase + ((nuint)py * mapped.RowPitch);
                     for (int px = 0; px < width; px += stepX)
                     {
                         int off = px * 4;
@@ -643,38 +1382,11 @@ public static unsafe class DxgiCapture
                 }
             }
 
-            byte[] buffer = session.LastBgraFrame is { Length: var len } && len == requiredLength
-                ? session.LastBgraFrame
-                : new byte[requiredLength];
-
-            byte* srcBase = (byte*)mapped.pData;
-            fixed (byte* dstBase = buffer)
-            {
-                int pairCount = width / 2;
-                bool hasTrailingPixel = (width & 1) != 0;
-
-                for (int row = 0; row < height; row++)
-                {
-                    byte* srcRow = srcBase + (nuint)row * mapped.RowPitch;
-                    byte* dstRow = dstBase + row * dstStride;
-                    Buffer.MemoryCopy(srcRow, dstRow, dstStride, dstStride);
-
-                    // Force alpha byte [x*4 + 3] = 0xFF (2 pixels per 64-bit word on little-endian x64)
-                    ulong* pairPtr = (ulong*)dstRow;
-                    for (int p = 0; p < pairCount; p++)
-                    {
-                        pairPtr[p] |= 0xFF000000_FF000000UL;
-                    }
-
-                    if (hasTrailingPixel)
-                    {
-                        ((uint*)dstRow)[width - 1] |= 0xFF000000u;
-                    }
-                }
-            }
-
-            session.LastBgraFrame = buffer;
-            return true;
+            return session.SlotRing.TryPublishStagingFrameLocked(
+                mapped.pData,
+                mapped.RowPitch,
+                allowSimd: true,
+                isSurfaceUpdate: isSurfaceUpdate);
         }
         finally
         {
@@ -682,49 +1394,32 @@ public static unsafe class DxgiCapture
         }
     }
 
-    private static void BlitBgraSubregion(
-        byte[] srcBgra,
-        int srcTotalWidth,
-        int srcTotalHeight,
-        int srcX,
-        int srcY,
+    private static void BlitFromPinnedPointer(
+        nint srcRoiPtr,
+        int srcStride,
         Bitmap dstBitmap,
         int dstX,
         int dstY,
         int copyWidth,
         int copyHeight)
     {
-        if (copyWidth <= 0 || copyHeight <= 0)
+        if (copyWidth <= 0 || copyHeight <= 0 || srcRoiPtr == 0)
         {
             return;
         }
 
-        if (srcX < 0 || srcY < 0 || srcX + copyWidth > srcTotalWidth || srcY + copyHeight > srcTotalHeight)
-        {
-            return;
-        }
-
-        long srcStrideLong = (long)srcTotalWidth * 4L;
         long rowBytesLong = (long)copyWidth * 4L;
-        long lastRowEndOffset = ((long)(srcY + copyHeight - 1) * srcStrideLong) + ((long)srcX * 4L) + rowBytesLong;
-        if (srcStrideLong <= 0 || rowBytesLong <= 0 || lastRowEndOffset > srcBgra.LongLength)
-        {
-            return;
-        }
-
         var lockRect = new Rectangle(dstX, dstY, copyWidth, copyHeight);
         var bmpData = dstBitmap.LockBits(lockRect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
         try
         {
-            fixed (byte* srcBase = srcBgra)
+            byte* srcBase = (byte*)srcRoiPtr;
+            byte* dstBase = (byte*)bmpData.Scan0;
+            for (int row = 0; row < copyHeight; row++)
             {
-                byte* dstBase = (byte*)bmpData.Scan0;
-                for (int row = 0; row < copyHeight; row++)
-                {
-                    byte* srcRow = srcBase + ((long)(srcY + row) * srcStrideLong) + ((long)srcX * 4L);
-                    byte* dstRow = dstBase + ((long)row * bmpData.Stride);
-                    Buffer.MemoryCopy(srcRow, dstRow, rowBytesLong, rowBytesLong);
-                }
+                byte* srcRow = srcBase + ((long)row * srcStride);
+                byte* dstRow = dstBase + ((long)row * bmpData.Stride);
+                Buffer.MemoryCopy(srcRow, dstRow, rowBytesLong, rowBytesLong);
             }
         }
         finally
@@ -733,11 +1428,11 @@ public static unsafe class DxgiCapture
         }
     }
 
-    private static OutputDuplicationSession? GetOrCreateSessionLocked(MonitorTarget monitor, bool ignoreCooldown)
+    private static OutputDuplicationSession? GetOrCreateSessionLocked(in MonitorTopologyEntry monitor, bool ignoreCooldown)
     {
         if (Sessions.TryGetValue(monitor.DeviceName, out var existing))
         {
-            if (existing.Matches(monitor))
+            if (existing.Matches(in monitor))
             {
                 return existing;
             }
@@ -756,7 +1451,7 @@ public static unsafe class DxgiCapture
             return null;
         }
 
-        var created = CreateSessionForMonitor(monitor, out bool accessDenied);
+        var created = CreateSessionForMonitor(in monitor, out bool accessDenied);
         if (created != null)
         {
             UnsupportedCooldownUntilUtc.Remove(monitor.DeviceName);
@@ -781,7 +1476,7 @@ public static unsafe class DxgiCapture
         }
     }
 
-    private static OutputDuplicationSession? CreateSessionForMonitor(MonitorTarget target, out bool accessDenied)
+    private static OutputDuplicationSession? CreateSessionForMonitor(in MonitorTopologyEntry target, out bool accessDenied)
     {
         accessDenied = false;
         int hrFactory = CreateDXGIFactory1(in IID_IDXGIFactory1, out IntPtr factory);
@@ -977,6 +1672,7 @@ public static unsafe class DxgiCapture
                 Bounds = bounds,
                 Width = width,
                 Height = height,
+                SlotRing = new DxgiFrameSlotRing(key, width, height),
                 Device = device,
                 Context = context,
                 Duplication = duplication,
@@ -998,35 +1694,6 @@ public static unsafe class DxgiCapture
             ComRelease(ref context);
             ComRelease(ref device);
         }
-    }
-
-    private static List<MonitorTarget> EnumerateDesktopMonitors()
-    {
-        var list = new List<MonitorTarget>();
-        int idx = 0;
-
-        NativeMethods.MonitorEnumProc proc = (IntPtr hMonitor, IntPtr hdcMonitor, ref NativeMethods.RECT lprcMonitor, IntPtr dwData) =>
-        {
-            var mi = new NativeMethods.MONITORINFOEX
-            {
-                cbSize = Marshal.SizeOf<NativeMethods.MONITORINFOEX>()
-            };
-            if (NativeMethods.GetMonitorInfo(hMonitor, ref mi))
-            {
-                idx++;
-                int w = mi.rcMonitor.Right - mi.rcMonitor.Left;
-                int h = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
-                if (w > 0 && h > 0)
-                {
-                    string name = string.IsNullOrWhiteSpace(mi.szDevice) ? $"DISPLAY{idx}" : mi.szDevice.Trim();
-                    list.Add(new MonitorTarget(name, hMonitor, mi.rcMonitor));
-                }
-            }
-            return true;
-        };
-
-        NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero);
-        return list;
     }
 
     private static string ReadFixedChar32(ref DXGI_OUTPUT_DESC desc)

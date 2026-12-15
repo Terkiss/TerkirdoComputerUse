@@ -7,14 +7,14 @@ namespace TerkirdoComputer.Mcp;
 
 public sealed class McpServer
 {
-    public const string ServerVersion = "2.0.0";
+    public const string ServerVersion = "2.1.0";
     public const string ServerName = "open-computer-use";
     public const string ProtocolVersion = "2025-03-26";
 
     public const string ServerInstructions =
         "Computer Use tools let you interact with Windows apps and games by performing high-speed I/O, UI, and humanized hardware input actions.\n\n" +
         "Begin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting, use `query` for targeted accessibility lookups, use `probe_screen` / `wait_for` for sub-millisecond UIA-less game pixel/hash/centroid sensing and reflex reactions, or use `manage_shared_frame` for zero-copy Local\\ shared-memory frame streaming. " +
-        "The available tools are list_apps, get_app_state, query, click, move_mouse, follow_trajectory, probe_screen, wait_for, manage_shared_frame, perform_secondary_action, scroll, drag, type_text, press_key, batch_actions, release_inputs, set_value, select_text, get_clipboard, set_clipboard, manage_window, capture_screen, launch_app, and close_app.\n\n" +
+        "The available tools are list_apps, get_app_state, query, click, move_mouse, follow_trajectory, execute_timeslices, probe_screen, wait_for, manage_shared_frame, perform_secondary_action, scroll, drag, type_text, press_key, batch_actions, release_inputs, set_value, select_text, get_clipboard, set_clipboard, manage_window, capture_screen, launch_app, and close_app.\n\n" +
         "Prefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. " +
         "Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. " +
         "The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus.";

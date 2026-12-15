@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using TerkirdoComputer.Core;
 
 namespace TerkirdoComputer.Windows;
@@ -9,6 +10,304 @@ public static class WindowManager
     private static readonly ConcurrentDictionary<int, (IntPtr Hwnd, long TimestampTicks)> TargetHwndCache = new();
     private static readonly ConcurrentDictionary<int, IntPtr> LastPrimaryHwndCache = new();
     private static readonly long TargetHwndCacheTtlTicks = (long)(0.150 * Stopwatch.Frequency);
+    private static readonly long RecentFocusTransitionTtlTicks = (long)(0.500 * Stopwatch.Frequency);
+
+    internal interface IFreshFrameSource
+    {
+        bool IsWindowAlreadyForeground(IntPtr hwnd);
+        bool IsWindowEligibleForDxgiPump(IntPtr hwnd);
+        bool TryCapturePreFocusBaseline(IntPtr hwnd, out string monitorKey, out long preSurfaceGen);
+        bool TryCaptureDisplayBaseline(string? display, out string monitorKey, out long preSurfaceGen);
+        bool TryPumpMonitorSurfaceGeneration(string monitorKey, uint timeoutMs, out long currentSurfaceGen);
+        void FlushCompositorFallback();
+    }
+
+    internal readonly record struct PreFocusSnapshot(
+        IntPtr Hwnd,
+        bool WasAlreadyForeground,
+        bool HasDxgiBaseline,
+        string MonitorKey,
+        long PreFocusSurfaceGen);
+
+    private sealed record RecentFocusTransition(
+        IntPtr Hwnd,
+        bool HasDxgiBaseline,
+        string MonitorKey,
+        long PreFocusSurfaceGen,
+        long TimestampTicks);
+
+    private sealed class LiveDxgiFreshFrameSource : IFreshFrameSource
+    {
+        public static readonly LiveDxgiFreshFrameSource Instance = new();
+
+        public bool IsWindowAlreadyForeground(IntPtr hwnd) =>
+            hwnd != IntPtr.Zero &&
+            NativeMethods.IsWindow(hwnd) &&
+            !NativeMethods.IsIconic(hwnd) &&
+            NativeMethods.IsWindowVisible(hwnd) &&
+            NativeMethods.GetForegroundWindow() == hwnd;
+
+        public bool IsWindowEligibleForDxgiPump(IntPtr hwnd)
+        {
+            if (DxgiCapture.IsDisabledByEnvironment())
+            {
+                return false;
+            }
+
+            if (hwnd == IntPtr.Zero)
+            {
+                return true;
+            }
+
+            if (!NativeMethods.IsWindow(hwnd) || NativeMethods.IsIconic(hwnd) || NativeMethods.IsCloaked(hwnd))
+            {
+                return false;
+            }
+
+            if (!NativeMethods.TryGetWindowScreenRect(hwnd, out var wr))
+            {
+                return false;
+            }
+
+            return ScreenCapture.IsRectUnoccludedInZOrder(hwnd, wr.Left, wr.Top, wr.Right, wr.Bottom);
+        }
+
+        public bool TryCapturePreFocusBaseline(IntPtr hwnd, out string monitorKey, out long preSurfaceGen)
+        {
+            monitorKey = string.Empty;
+            preSurfaceGen = 0;
+            if (DxgiCapture.IsDisabledByEnvironment() ||
+                !DxgiCapture.TryResolveDominantMonitorForWindow(hwnd, out var monitor) ||
+                !DxgiCapture.TrySampleMonitorSurfaceBaseline(in monitor, out preSurfaceGen))
+            {
+                return false;
+            }
+
+            monitorKey = monitor.DeviceName;
+            return true;
+        }
+
+        public bool TryCaptureDisplayBaseline(string? display, out string monitorKey, out long preSurfaceGen)
+        {
+            monitorKey = string.Empty;
+            preSurfaceGen = 0;
+            if (DxgiCapture.IsDisabledByEnvironment() ||
+                !DxgiCapture.TryResolveMonitorByDisplay(display, out var monitor) ||
+                !DxgiCapture.TrySampleMonitorSurfaceBaseline(in monitor, out preSurfaceGen))
+            {
+                return false;
+            }
+
+            monitorKey = monitor.DeviceName;
+            return true;
+        }
+
+        public bool TryPumpMonitorSurfaceGeneration(string monitorKey, uint timeoutMs, out long currentSurfaceGen) =>
+            DxgiCapture.TryPumpMonitorSurfaceGeneration(monitorKey, timeoutMs, out currentSurfaceGen);
+
+        public void FlushCompositorFallback()
+        {
+            try
+            {
+                _ = DwmFlush();
+            }
+            catch
+            {
+                // Ignore if DWM is unavailable
+            }
+        }
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+
+    private static IFreshFrameSource? _freshFrameSourceOverride;
+    private static RecentFocusTransition? _lastFocusTransition;
+
+    internal static IFreshFrameSource? FreshFrameSourceOverride
+    {
+        get => Volatile.Read(ref _freshFrameSourceOverride);
+        set
+        {
+            Volatile.Write(ref _lastFocusTransition, null);
+            Volatile.Write(ref _freshFrameSourceOverride, value);
+        }
+    }
+
+    private static IFreshFrameSource ActiveFreshSource =>
+        Volatile.Read(ref _freshFrameSourceOverride) ?? LiveDxgiFreshFrameSource.Instance;
+
+    internal static bool TrySampleMonitorBaseline(IntPtr hwnd, out string monitorKey, out long preSurfaceGen) =>
+        ActiveFreshSource.TryCapturePreFocusBaseline(hwnd, out monitorKey, out preSurfaceGen);
+
+    /// <summary>
+    /// Samples wasAlreadyForeground &amp; preFocusSurfaceGen strictly BEFORE BringWindowToForeground / ShowWindow(SW_RESTORE).
+    /// </summary>
+    internal static PreFocusSnapshot CapturePreFocusState(IntPtr hwnd)
+    {
+        var source = ActiveFreshSource;
+        if (source.IsWindowAlreadyForeground(hwnd))
+        {
+            return new PreFocusSnapshot(hwnd, WasAlreadyForeground: true, HasDxgiBaseline: false, MonitorKey: string.Empty, PreFocusSurfaceGen: 0);
+        }
+
+        bool hasBaseline = source.TryCapturePreFocusBaseline(hwnd, out string monKey, out long preGen);
+        Volatile.Write(ref _lastFocusTransition, new RecentFocusTransition(hwnd, hasBaseline, monKey, preGen, Stopwatch.GetTimestamp()));
+        return new PreFocusSnapshot(hwnd, WasAlreadyForeground: false, HasDxgiBaseline: hasBaseline, MonitorKey: monKey, PreFocusSurfaceGen: preGen);
+    }
+
+    internal static void RecordPreFocusTransitionBaseline(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var source = ActiveFreshSource;
+        if (source.IsWindowAlreadyForeground(hwnd))
+        {
+            return;
+        }
+
+        bool hasBaseline = source.TryCapturePreFocusBaseline(hwnd, out string monKey, out long preGen);
+        Volatile.Write(ref _lastFocusTransition, new RecentFocusTransition(hwnd, hasBaseline, monKey, preGen, Stopwatch.GetTimestamp()));
+    }
+
+    /// <summary>
+    /// Completes the post-focus freshness gate:
+    /// - wasAlreadyForeground == true -> 0ms wait, returns true.
+    /// - Active DXGI pump (&lt;= 16ms slices, releasing DxgiCapture.SyncRoot between iterations) up to 80ms (&lt;= 120ms ceiling).
+    /// - Static 0-pixel-change window, occluded PrintWindow path, or DXGI-disabled -> single DwmFlush() fallback, returns false.
+    /// </summary>
+    internal static bool CompleteEnsureFreshAfterFocus(in PreFocusSnapshot pre)
+    {
+        if (pre.WasAlreadyForeground)
+        {
+            return true;
+        }
+
+        var source = ActiveFreshSource;
+        if (!pre.HasDxgiBaseline || !source.IsWindowEligibleForDxgiPump(pre.Hwnd))
+        {
+            source.FlushCompositorFallback();
+            return false;
+        }
+
+        double ticksPerMs = Stopwatch.Frequency / 1000.0;
+        long startQpc = Stopwatch.GetTimestamp();
+        const double maxPumpBudgetMs = 80.0;
+
+        while (true)
+        {
+            double elapsedMs = (Stopwatch.GetTimestamp() - startQpc) / ticksPerMs;
+            double remMs = maxPumpBudgetMs - elapsedMs;
+            if (remMs <= 0.0)
+            {
+                break;
+            }
+
+            long sliceStartQpc = Stopwatch.GetTimestamp();
+            uint sliceTimeoutMs = (uint)Math.Clamp((int)Math.Ceiling(Math.Min(16.0, remMs)), 1, 16);
+            if (!source.TryPumpMonitorSurfaceGeneration(pre.MonitorKey, sliceTimeoutMs, out long currentGen))
+            {
+                source.FlushCompositorFallback();
+                return false;
+            }
+
+            if (currentGen > pre.PreFocusSurfaceGen)
+            {
+                return true;
+            }
+
+            double sliceDurationMs = (Stopwatch.GetTimestamp() - sliceStartQpc) / ticksPerMs;
+            double remAfterMs = maxPumpBudgetMs - ((Stopwatch.GetTimestamp() - startQpc) / ticksPerMs);
+            if (remAfterMs <= 0.0)
+            {
+                break;
+            }
+
+            if (sliceDurationMs < 2.0)
+            {
+                PrecisionTimer.WaitMs(Math.Min(4.0, remAfterMs));
+            }
+        }
+
+        if ((Stopwatch.GetTimestamp() - startQpc) / ticksPerMs < 95.0)
+        {
+            source.FlushCompositorFallback();
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Ensures a fresh surface frame for observation tools (probe_screen, capture_screen, get_app_state, /screenshot)
+    /// when ensure_fresh_after_focus: true is specified.
+    /// </summary>
+    internal static bool EnsureFreshFrameForObservation(IntPtr hwnd, string? display)
+    {
+        var source = ActiveFreshSource;
+        long nowTicks = Stopwatch.GetTimestamp();
+        var recent = Volatile.Read(ref _lastFocusTransition);
+
+        if (hwnd != IntPtr.Zero)
+        {
+            if (recent != null &&
+                recent.Hwnd == hwnd &&
+                (ulong)(nowTicks - recent.TimestampTicks) <= (ulong)RecentFocusTransitionTtlTicks)
+            {
+                var recentSnap = new PreFocusSnapshot(
+                    Hwnd: hwnd,
+                    WasAlreadyForeground: false,
+                    HasDxgiBaseline: recent.HasDxgiBaseline,
+                    MonitorKey: recent.MonitorKey,
+                    PreFocusSurfaceGen: recent.PreFocusSurfaceGen);
+                return CompleteEnsureFreshAfterFocus(in recentSnap);
+            }
+
+            if (source.IsWindowAlreadyForeground(hwnd))
+            {
+                return true;
+            }
+
+            // Window is not foreground and had no recent focus transition: bounded fallback without stealing focus
+            source.FlushCompositorFallback();
+            return false;
+        }
+
+        // Display-level capture_screen / untargeted probe_screen
+        if (recent != null &&
+            (ulong)(nowTicks - recent.TimestampTicks) <= (ulong)RecentFocusTransitionTtlTicks &&
+            recent.HasDxgiBaseline)
+        {
+            var dispRecentSnap = new PreFocusSnapshot(
+                Hwnd: IntPtr.Zero,
+                WasAlreadyForeground: false,
+                HasDxgiBaseline: true,
+                MonitorKey: recent.MonitorKey,
+                PreFocusSurfaceGen: recent.PreFocusSurfaceGen);
+            return CompleteEnsureFreshAfterFocus(in dispRecentSnap);
+        }
+
+        if (source.TryCaptureDisplayBaseline(display, out string dispMonKey, out long dispPreGen))
+        {
+            var dispSnap = new PreFocusSnapshot(
+                Hwnd: IntPtr.Zero,
+                WasAlreadyForeground: false,
+                HasDxgiBaseline: true,
+                MonitorKey: dispMonKey,
+                PreFocusSurfaceGen: dispPreGen);
+            return CompleteEnsureFreshAfterFocus(in dispSnap);
+        }
+
+        source.FlushCompositorFallback();
+        return false;
+    }
+
+    internal static void ResetFreshFrameHooksForTests()
+    {
+        Volatile.Write(ref _freshFrameSourceOverride, null);
+        Volatile.Write(ref _lastFocusTransition, null);
+    }
 
     public static bool IsSystemHelperWindowClass(string cls)
     {
@@ -151,7 +450,8 @@ public static class WindowManager
         string suffix = trimmed[4..].Trim();
         if (!int.TryParse(suffix, out strictPid) || strictPid <= 0)
         {
-            throw new ArgumentException($"Invalid pid format '{query}': pid:<id> requires a positive integer.");
+            throw new ArgumentException(
+                $"Invalid pid format '{query}': pid:<id> requires a positive integer (e.g. 'pid:12345'). Tip: Query GET /api/apps and use items[i].pid with ?pid=<id> (or items[i].target), ensure your shell variable is non-empty, and avoid PowerShell built-in $PID.");
         }
 
         return true;
@@ -164,7 +464,8 @@ public static class WindowManager
         double? x = null,
         double? y = null,
         double? width = null,
-        double? height = null)
+        double? height = null,
+        bool ensureFreshAfterFocus = false)
     {
         if (string.IsNullOrWhiteSpace(action))
         {
@@ -333,6 +634,14 @@ public static class WindowManager
                 $"Security verification failed: HWND {hwnd} is owned by PID {windowOwnerPid}, but expected PID {proc.Id}.");
         }
 
+        bool? freshFrameAcquired = null;
+        PreFocusSnapshot preFocusSnap = default;
+        bool sampleFreshOnFocusOrRestore = ensureFreshAfterFocus && normAction is "focus" or "restore";
+        if (sampleFreshOnFocusOrRestore)
+        {
+            preFocusSnap = CapturePreFocusState(hwnd);
+        }
+
         switch (normAction)
         {
             case "focus":
@@ -437,7 +746,18 @@ public static class WindowManager
                 break;
         }
 
-        PrecisionTimer.WaitMs(15);
+        if (sampleFreshOnFocusOrRestore)
+        {
+            if (!preFocusSnap.WasAlreadyForeground)
+            {
+                PrecisionTimer.WaitMs(6);
+            }
+            freshFrameAcquired = CompleteEnsureFreshAfterFocus(in preFocusSnap);
+        }
+        else
+        {
+            PrecisionTimer.WaitMs(15);
+        }
 
         if (normAction == "resize" && width.HasValue && height.HasValue)
         {
@@ -501,7 +821,8 @@ public static class WindowManager
             App = proc.ProcessName,
             PID = proc.Id,
             Action = normAction,
-            Bounds = bounds
+            Bounds = bounds,
+            FreshFrameAcquired = freshFrameAcquired
         };
     }
 
@@ -518,6 +839,8 @@ public static class WindowManager
         {
             return;
         }
+
+        RecordPreFocusTransitionBaseline(hwnd);
 
         bool targetResponsive = false;
         for (int waitAttempt = 0; waitAttempt < 6; waitAttempt++)
@@ -633,9 +956,14 @@ public static class WindowManager
         public int Area { get; set; }
     }
 
-    public static IntPtr GetTargetHwnd(Process proc)
+    public static IntPtr GetTargetHwnd(Process proc) =>
+        GetTargetHwndCore(proc.Id, proc);
+
+    internal static IntPtr GetTargetHwndByPid(int targetPid) =>
+        targetPid > 0 ? GetTargetHwndCore(targetPid, null) : IntPtr.Zero;
+
+    private static IntPtr GetTargetHwndCore(int targetPid, Process? proc)
     {
-        int targetPid = proc.Id;
         long nowTicks = Stopwatch.GetTimestamp();
 
         if (TargetHwndCache.TryGetValue(targetPid, out var cached) &&
@@ -658,7 +986,7 @@ public static class WindowManager
             try
             {
                 NativeMethods.GetWindowThreadProcessId(hWnd, out uint pid);
-                if (pid != (uint)proc.Id)
+                if (pid != (uint)targetPid)
                 {
                     return true;
                 }
@@ -731,6 +1059,11 @@ public static class WindowManager
 
         if (candidates.Count == 0)
         {
+            if (proc == null)
+            {
+                return IntPtr.Zero;
+            }
+
             try
             {
                 proc.Refresh();
@@ -740,6 +1073,16 @@ public static class WindowManager
             {
                 return IntPtr.Zero;
             }
+        }
+
+        if (candidates.Count == 1)
+        {
+            var only = candidates[0];
+            if (only.IsIconic || (only.IsVisible && only.HasTitle && only.Area >= 10000))
+            {
+                RememberTargetHwnd(targetPid, only.Hwnd);
+            }
+            return only.Hwnd;
         }
 
         IntPtr stickyHwnd = IntPtr.Zero;
@@ -765,7 +1108,10 @@ public static class WindowManager
         }
 
         IntPtr mainHwnd = IntPtr.Zero;
-        try { proc.Refresh(); mainHwnd = proc.MainWindowHandle; } catch { }
+        if (proc != null)
+        {
+            try { proc.Refresh(); mainHwnd = proc.MainWindowHandle; } catch { }
+        }
 
         // Filter out empty window titles (GetWindowText) when a main application window is present
         bool hasMainAppWindow = candidates.Any(c =>
@@ -827,6 +1173,11 @@ public static class WindowManager
                 RememberTargetHwnd(targetPid, best.Hwnd);
             }
             return best.Hwnd;
+        }
+
+        if (proc == null)
+        {
+            return IntPtr.Zero;
         }
 
         try
