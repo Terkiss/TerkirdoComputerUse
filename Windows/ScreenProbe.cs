@@ -123,6 +123,41 @@ internal sealed class CompiledProbePlan
     public required int BboxOriginY { get; init; }
     public required int BboxWidth { get; init; }
     public required int BboxHeight { get; init; }
+    public string CaptureSpace { get; init; } = "screen";
+    public string RequestedSpace { get; init; } = "screen";
+    public int BasisOriginX { get; init; }
+    public int BasisOriginY { get; init; }
+    public int BasisContainerWidth { get; init; }
+    public int BasisContainerHeight { get; init; }
+    public CaptureCoordinateBasis? Basis { get; init; }
+    public int? ExplicitImageWidth { get; init; }
+    public int? ExplicitImageHeight { get; init; }
+
+    public bool NeedsProjectionBackToRequestedSpace =>
+        RequestedSpace is "image" or "normalized" or "vlm1000";
+
+    public CaptureCoordinateBasis? GetEffectiveProjectionBasis()
+    {
+        if (string.Equals(RequestedSpace, "image", StringComparison.OrdinalIgnoreCase) &&
+            ExplicitImageWidth is int ew && ew > 0 &&
+            ExplicitImageHeight is int eh && eh > 0)
+        {
+            return Basis.HasValue
+                ? Basis.Value with { ImageWidth = ew, ImageHeight = eh }
+                : new CaptureCoordinateBasis(
+                    CaptureSpace,
+                    0,
+                    0,
+                    BasisContainerWidth,
+                    BasisContainerHeight,
+                    ew,
+                    eh,
+                    BasisContainerWidth,
+                    BasisContainerHeight);
+        }
+
+        return Basis;
+    }
 
     public CompiledProbePlan WithBoundingBoxOrigin(int bboxOriginX, int bboxOriginY) =>
         new()
@@ -132,7 +167,16 @@ internal sealed class CompiledProbePlan
             BboxOriginX = bboxOriginX,
             BboxOriginY = bboxOriginY,
             BboxWidth = BboxWidth,
-            BboxHeight = BboxHeight
+            BboxHeight = BboxHeight,
+            CaptureSpace = CaptureSpace,
+            RequestedSpace = RequestedSpace,
+            BasisOriginX = BasisOriginX,
+            BasisOriginY = BasisOriginY,
+            BasisContainerWidth = BasisContainerWidth,
+            BasisContainerHeight = BasisContainerHeight,
+            Basis = Basis,
+            ExplicitImageWidth = ExplicitImageWidth,
+            ExplicitImageHeight = ExplicitImageHeight
         };
 }
 
@@ -335,6 +379,357 @@ public static class ScreenProbe
         };
     }
 
+    internal static (
+        string CaptureSpace,
+        int LiveBaseOriginX,
+        int LiveBaseOriginY,
+        int LiveContainerWidth,
+        int LiveContainerHeight,
+        CaptureCoordinateBasis? Basis,
+        Frame? TargetWindowBounds,
+        Frame? TargetClientBounds) ResolveProbeSpaceContext(
+        AutomationService automationService,
+        Process? process,
+        IntPtr hwnd,
+        bool hasTargetApp,
+        bool snapshotClientOnly,
+        string? display,
+        string normSpace)
+    {
+        Frame? targetWindowBounds = null;
+        Frame? targetClientBounds = null;
+        CaptureCoordinateBasis? basis = null;
+
+        if (hasTargetApp)
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                targetClientBounds = WindowManager.GetClientScreenBounds(hwnd);
+                if (ScreenCapture.TryResolveWindowProcessIdentity(hwnd, out int resolvedPid, out long creationFt) &&
+                    CoordinateTransform.TryGetBasis(resolvedPid, hwnd, creationFt, out var winBasis))
+                {
+                    basis = winBasis;
+                }
+            }
+
+            if (process != null)
+            {
+                targetWindowBounds = automationService.GetWindowBounds(process, null, hwnd);
+            }
+
+            if (normSpace == "client")
+            {
+                int ox = targetClientBounds != null ? (int)Math.Round(targetClientBounds.X) : 0;
+                int oy = targetClientBounds != null ? (int)Math.Round(targetClientBounds.Y) : 0;
+                int cw = targetClientBounds != null ? (int)Math.Round(targetClientBounds.Width) : 0;
+                int ch = targetClientBounds != null ? (int)Math.Round(targetClientBounds.Height) : 0;
+                return ("client", ox, oy, cw, ch, basis, targetWindowBounds, targetClientBounds);
+            }
+
+            if (normSpace == "window")
+            {
+                int ox = targetWindowBounds != null ? (int)Math.Round(targetWindowBounds.X) : 0;
+                int oy = targetWindowBounds != null ? (int)Math.Round(targetWindowBounds.Y) : 0;
+                int cw = targetWindowBounds != null ? (int)Math.Round(targetWindowBounds.Width) : 0;
+                int ch = targetWindowBounds != null ? (int)Math.Round(targetWindowBounds.Height) : 0;
+                return ("window", ox, oy, cw, ch, basis, targetWindowBounds, targetClientBounds);
+            }
+
+            if (normSpace == "screen")
+            {
+                var topo = DxgiCapture.GetCachedTopology();
+                int vw = topo.VirtualWidth > 0 ? topo.VirtualWidth : NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSCREEN);
+                int vh = topo.VirtualHeight > 0 ? topo.VirtualHeight : NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSCREEN);
+                return ("screen", topo.VirtualX, topo.VirtualY, vw, vh, basis, targetWindowBounds, targetClientBounds);
+            }
+
+            // image | normalized | vlm1000 against a target app
+            bool useClient = basis.HasValue
+                ? string.Equals(basis.Value.BaseSpace, "client", StringComparison.OrdinalIgnoreCase)
+                : snapshotClientOnly;
+
+            if (useClient)
+            {
+                if (targetClientBounds == null || targetClientBounds.Width <= 0 || targetClientBounds.Height <= 0)
+                {
+                    throw new InvalidOperationException("Target window client area is unavailable (window may be minimized or closed).");
+                }
+
+                return (
+                    "client",
+                    (int)Math.Round(targetClientBounds.X),
+                    (int)Math.Round(targetClientBounds.Y),
+                    (int)Math.Round(targetClientBounds.Width),
+                    (int)Math.Round(targetClientBounds.Height),
+                    basis,
+                    targetWindowBounds,
+                    targetClientBounds);
+            }
+
+            if (targetWindowBounds == null || targetWindowBounds.Width <= 0 || targetWindowBounds.Height <= 0)
+            {
+                throw new InvalidOperationException("Target window bounds are unavailable (window may be minimized or closed).");
+            }
+
+            return (
+                "window",
+                (int)Math.Round(targetWindowBounds.X),
+                (int)Math.Round(targetWindowBounds.Y),
+                (int)Math.Round(targetWindowBounds.Width),
+                (int)Math.Round(targetWindowBounds.Height),
+                basis,
+                targetWindowBounds,
+                targetClientBounds);
+        }
+
+        // Screen-only target
+        if (CoordinateTransform.TryGetScreenBasis(out var screenBasis))
+        {
+            basis = screenBasis;
+        }
+
+        var topology = DxgiCapture.GetCachedTopology();
+        int virtX = topology.VirtualWidth > 0 && topology.VirtualHeight > 0 ? topology.VirtualX : 0;
+        int virtY = topology.VirtualWidth > 0 && topology.VirtualHeight > 0 ? topology.VirtualY : 0;
+        int virtW = topology.VirtualWidth > 0 ? topology.VirtualWidth : NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSCREEN);
+        int virtH = topology.VirtualHeight > 0 ? topology.VirtualHeight : NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSCREEN);
+        if (virtW <= 0) virtW = 1920;
+        if (virtH <= 0) virtH = 1080;
+
+        string targetDisp = string.IsNullOrWhiteSpace(display) ? "1" : display.Trim();
+        if (!string.Equals(targetDisp, "all", StringComparison.OrdinalIgnoreCase) && !basis.HasValue)
+        {
+            ScreenCapture.ResolveScreenCaptureRect(
+                targetDisp,
+                null,
+                null,
+                null,
+                null,
+                out int dispX,
+                out int dispY,
+                out int dispW,
+                out int dispH,
+                out _,
+                out _,
+                out _,
+                buildRegionFrame: false);
+            return ("screen", dispX, dispY, dispW, dispH, basis, null, null);
+        }
+
+        return ("screen", virtX, virtY, virtW, virtH, basis, null, null);
+    }
+
+    internal static CompiledProbePlan CompileSpecsForSpace(
+        IReadOnlyList<PointProbeSpec> points,
+        IReadOnlyList<RegionProbeSpec> regions,
+        string normSpace,
+        string captureSpace,
+        bool hasTargetApp,
+        int liveBaseOriginX,
+        int liveBaseOriginY,
+        int liveContainerWidth,
+        int liveContainerHeight,
+        CaptureCoordinateBasis? basis,
+        int? explicitImageWidth = null,
+        int? explicitImageHeight = null)
+    {
+        if (normSpace is "window" or "client" or "screen")
+        {
+            var basePlan = CompileSpecs(points, regions);
+            return new CompiledProbePlan
+            {
+                Points = basePlan.Points,
+                Regions = basePlan.Regions,
+                BboxOriginX = basePlan.BboxOriginX,
+                BboxOriginY = basePlan.BboxOriginY,
+                BboxWidth = basePlan.BboxWidth,
+                BboxHeight = basePlan.BboxHeight,
+                CaptureSpace = captureSpace,
+                RequestedSpace = normSpace,
+                BasisOriginX = liveBaseOriginX,
+                BasisOriginY = liveBaseOriginY,
+                BasisContainerWidth = liveContainerWidth,
+                BasisContainerHeight = liveContainerHeight,
+                Basis = basis
+            };
+        }
+
+        int pCount = points?.Count ?? 0;
+        int rCount = regions?.Count ?? 0;
+        if (pCount + rCount < 1)
+        {
+            throw new ArgumentException("probe_screen requires at least one item in 'points' or 'regions'.");
+        }
+        if (pCount > MaxPoints)
+        {
+            throw new ArgumentException($"points count ({pCount}) exceeds maximum of {MaxPoints}.");
+        }
+        if (rCount > MaxRegions)
+        {
+            throw new ArgumentException($"regions count ({rCount}) exceeds maximum of {MaxRegions}.");
+        }
+
+        int left = int.MaxValue;
+        int top = int.MaxValue;
+        int right = int.MinValue;
+        int bottom = int.MinValue;
+
+        var compiledPoints = pCount > 0 ? new CompiledPointSpec[pCount] : [];
+        for (int i = 0; i < pCount; i++)
+        {
+            var pt = points![i];
+            if (pt.Tolerance < 0 || pt.Tolerance > 255)
+            {
+                throw new ArgumentException($"Point[{i}] tolerance must be between 0 and 255.");
+            }
+
+            bool hasColor = false;
+            byte er = 0, eg = 0, eb = 0;
+            string? eHex = null;
+            if (!string.IsNullOrWhiteSpace(pt.ExpectedHex))
+            {
+                (er, eg, eb, eHex) = ParseHexColor(pt.ExpectedHex, $"points[{i}].expected_hex");
+                hasColor = true;
+            }
+
+            var resolved = CoordinateTransform.ResolvePointToScreen(
+                pt.X,
+                pt.Y,
+                normSpace,
+                liveBaseOriginX,
+                liveBaseOriginY,
+                liveContainerWidth,
+                liveContainerHeight,
+                basis,
+                explicitImageWidth,
+                explicitImageHeight);
+
+            int px = hasTargetApp ? resolved.LocalX : resolved.ScreenX;
+            int py = hasTargetApp ? resolved.LocalY : resolved.ScreenY;
+            if (px < left) left = px;
+            if (py < top) top = py;
+            if (px + 1 > right) right = px + 1;
+            if (py + 1 > bottom) bottom = py + 1;
+
+            compiledPoints[i] = new CompiledPointSpec(
+                string.IsNullOrWhiteSpace(pt.Label) ? null : pt.Label,
+                pt.X,
+                pt.Y,
+                px,
+                py,
+                hasColor,
+                er,
+                eg,
+                eb,
+                eHex,
+                pt.Tolerance,
+                pt.Negate);
+        }
+
+        var compiledRegions = rCount > 0 ? new CompiledRegionSpec[rCount] : [];
+        for (int i = 0; i < rCount; i++)
+        {
+            var reg = regions![i];
+            if (reg.Tolerance < 0 || reg.Tolerance > 255)
+            {
+                throw new ArgumentException($"Region[{i}] tolerance must be between 0 and 255.");
+            }
+
+            bool hasTarget = false;
+            byte tr = 0, tg = 0, tb = 0;
+            string? tHex = null;
+            if (!string.IsNullOrWhiteSpace(reg.TargetHex))
+            {
+                (tr, tg, tb, tHex) = ParseHexColor(reg.TargetHex, $"regions[{i}].target_hex");
+                hasTarget = true;
+            }
+
+            bool hasChangedHash = false;
+            bool isInitialHash = false;
+            ulong parsedHash = 0UL;
+            if (!string.IsNullOrWhiteSpace(reg.ChangedFromHash))
+            {
+                hasChangedHash = true;
+                string rawHash = reg.ChangedFromHash!.Trim();
+                if (string.Equals(rawHash, "initial", StringComparison.OrdinalIgnoreCase))
+                {
+                    isInitialHash = true;
+                }
+                else
+                {
+                    string hexPart = rawHash.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? rawHash[2..] : rawHash;
+                    if (hexPart.Length is >= 1 and <= 16 &&
+                        ulong.TryParse(hexPart, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong hVal))
+                    {
+                        parsedHash = hVal;
+                    }
+                }
+            }
+
+            var resolved = CoordinateTransform.ResolveRectToScreen(
+                reg.X,
+                reg.Y,
+                reg.Width,
+                reg.Height,
+                normSpace,
+                liveBaseOriginX,
+                liveBaseOriginY,
+                liveContainerWidth,
+                liveContainerHeight,
+                basis,
+                explicitImageWidth,
+                explicitImageHeight);
+
+            int rx = hasTargetApp ? resolved.LocalX : resolved.ScreenX;
+            int ry = hasTargetApp ? resolved.LocalY : resolved.ScreenY;
+            int rw = Math.Clamp(resolved.Width, 1, 16384);
+            int rh = Math.Clamp(resolved.Height, 1, 16384);
+            if (rx < left) left = rx;
+            if (ry < top) top = ry;
+            if (rx + rw > right) right = rx + rw;
+            if (ry + rh > bottom) bottom = ry + rh;
+
+            compiledRegions[i] = new CompiledRegionSpec(
+                string.IsNullOrWhiteSpace(reg.Label) ? null : reg.Label,
+                reg.X,
+                reg.Y,
+                rx,
+                ry,
+                rw,
+                rh,
+                hasTarget,
+                tr,
+                tg,
+                tb,
+                tHex,
+                reg.Tolerance,
+                reg.MinMatchCount,
+                reg.MinMatchRatio,
+                hasChangedHash,
+                isInitialHash,
+                parsedHash);
+        }
+
+        return new CompiledProbePlan
+        {
+            Points = compiledPoints,
+            Regions = compiledRegions,
+            BboxOriginX = left,
+            BboxOriginY = top,
+            BboxWidth = Math.Clamp(right - left, 1, 16384),
+            BboxHeight = Math.Clamp(bottom - top, 1, 16384),
+            CaptureSpace = captureSpace,
+            RequestedSpace = normSpace,
+            BasisOriginX = liveBaseOriginX,
+            BasisOriginY = liveBaseOriginY,
+            BasisContainerWidth = liveContainerWidth,
+            BasisContainerHeight = liveContainerHeight,
+            Basis = basis,
+            ExplicitImageWidth = explicitImageWidth,
+            ExplicitImageHeight = explicitImageHeight
+        };
+    }
+
     public static VisionProbeResult Probe(
         AutomationService automationService,
         string? app,
@@ -344,26 +739,25 @@ public static class ScreenProbe
         IReadOnlyList<PointProbeSpec> points,
         IReadOnlyList<RegionProbeSpec> regions,
         bool fastNonBlocking = false,
-        bool ensureFreshAfterFocus = false)
+        bool ensureFreshAfterFocus = false,
+        bool includeCursor = true,
+        int? imageWidth = null,
+        int? imageHeight = null)
     {
-        CompiledProbePlan plan = CompileSpecs(points, regions);
-
         var sw = Stopwatch.StartNew();
         NativeMethods.EnsurePerMonitorDpiAwareness();
 
         bool hasTargetApp = !string.IsNullOrWhiteSpace(app) || pid.HasValue;
         string normSpace;
-        int minX = plan.BboxOriginX;
-        int minY = plan.BboxOriginY;
-        int bboxW = plan.BboxWidth;
-        int bboxH = plan.BboxHeight;
+        Process? process = null;
+        IntPtr hwnd = IntPtr.Zero;
+        bool snapshotClientOnly = false;
         bool? freshFrameAcquired = null;
 
-        Bitmap? capturedBitmap = null;
         if (hasTargetApp)
         {
-            var process = automationService.ResolveApp(app, pid);
-            IntPtr hwnd = WindowManager.GetTargetHwnd(process);
+            process = automationService.ResolveApp(app, pid);
+            hwnd = WindowManager.GetTargetHwnd(process);
             if (hwnd == IntPtr.Zero)
             {
                 hwnd = process.MainWindowHandle;
@@ -375,12 +769,74 @@ public static class ScreenProbe
             }
 
             var currentSnapshot = automationService.GetCurrentSnapshot(app, pid);
-            normSpace = WindowManager.NormalizeCoordinateSpace(
+            snapshotClientOnly = currentSnapshot?.ClientOnly == true;
+            normSpace = CoordinateTransform.ParseCoordinateSpace(
                 coordinateSpace,
-                hasTargetApp: true,
-                snapshotClientOnly: currentSnapshot?.ClientOnly == true);
+                defaultSpace: snapshotClientOnly ? "client" : "window");
+        }
+        else
+        {
+            normSpace = CoordinateTransform.ParseCoordinateSpace(coordinateSpace, defaultSpace: "screen");
+            if (normSpace is "window" or "client")
+            {
+                throw new ArgumentException($"coordinate_space '{normSpace}' requires a target application ('app' or 'pid').");
+            }
 
-            if (normSpace == "client")
+            string targetDisplayForFresh = string.IsNullOrWhiteSpace(display) ? "1" : display.Trim();
+            if (ensureFreshAfterFocus)
+            {
+                freshFrameAcquired = WindowManager.EnsureFreshFrameForObservation(IntPtr.Zero, targetDisplayForFresh);
+            }
+        }
+
+        var (captureSpace, liveOriginX, liveOriginY, liveContainerW, liveContainerH, resolvedBasis, targetWindowBounds, targetClientBounds) =
+            ResolveProbeSpaceContext(
+                automationService,
+                process,
+                hwnd,
+                hasTargetApp,
+                snapshotClientOnly,
+                display,
+                normSpace);
+
+        CompiledProbePlan plan = CompileSpecsForSpace(
+            points,
+            regions,
+            normSpace,
+            captureSpace,
+            hasTargetApp,
+            liveOriginX,
+            liveOriginY,
+            liveContainerW,
+            liveContainerH,
+            resolvedBasis,
+            imageWidth,
+            imageHeight);
+
+        int minX = plan.BboxOriginX;
+        int minY = plan.BboxOriginY;
+        int bboxW = plan.BboxWidth;
+        int bboxH = plan.BboxHeight;
+
+        VisionProbeResult AttachMetadata(VisionProbeResult res)
+        {
+            res.FreshFrameAcquired = freshFrameAcquired;
+            if (includeCursor)
+            {
+                res.Cursor = CursorService.GetCursorState(
+                    coordinateSpace: normSpace,
+                    targetWindowBounds: targetWindowBounds,
+                    targetClientBounds: targetClientBounds,
+                    basis: plan.GetEffectiveProjectionBasis(),
+                    drawn: false);
+            }
+            return res;
+        }
+
+        Bitmap? capturedBitmap = null;
+        if (hasTargetApp)
+        {
+            if (captureSpace == "client")
             {
                 if (!NativeMethods.TryGetClientScreenRect(hwnd, out var clientRect))
                 {
@@ -410,15 +866,13 @@ public static class ScreenProbe
                             plan,
                             normSpace,
                             sw.Elapsed.TotalMilliseconds);
-                        res.FreshFrameAcquired = freshFrameAcquired;
                         GC.KeepAlive(clientLease.Buffer);
-                        return res;
+                        return AttachMetadata(res);
                     }
                 }
 
-                var windowBounds = automationService.GetWindowBounds(process, null, hwnd);
                 capturedBitmap = ScreenCapture.CaptureWindowRawBitmap(
-                    windowBounds,
+                    targetWindowBounds,
                     hwnd,
                     minX,
                     minY,
@@ -434,7 +888,7 @@ public static class ScreenProbe
                     bboxH,
                     fastNonBlocking);
             }
-            else if (normSpace == "window")
+            else if (captureSpace == "window")
             {
                 if (ScreenCapture.TryAcquireWindowRegionLease(
                         hwnd,
@@ -459,15 +913,13 @@ public static class ScreenProbe
                             plan,
                             normSpace,
                             sw.Elapsed.TotalMilliseconds);
-                        res.FreshFrameAcquired = freshFrameAcquired;
                         GC.KeepAlive(windowLease.Buffer);
-                        return res;
+                        return AttachMetadata(res);
                     }
                 }
 
-                var windowBounds = automationService.GetWindowBounds(process, null, hwnd);
                 capturedBitmap = ScreenCapture.CaptureWindowRawBitmap(
-                    windowBounds,
+                    targetWindowBounds,
                     hwnd,
                     minX,
                     minY,
@@ -476,11 +928,11 @@ public static class ScreenProbe
                     clientOnly: false,
                     fastNonBlocking: fastNonBlocking);
 
-                if (capturedBitmap == null && windowBounds != null)
+                if (capturedBitmap == null && targetWindowBounds != null)
                 {
                     capturedBitmap = ScreenCapture.CaptureAbsoluteScreenRectBitmap(
-                        (int)Math.Round(windowBounds.X) + minX,
-                        (int)Math.Round(windowBounds.Y) + minY,
+                        (int)Math.Round(targetWindowBounds.X) + minX,
+                        (int)Math.Round(targetWindowBounds.Y) + minY,
                         bboxW,
                         bboxH,
                         fastNonBlocking);
@@ -502,9 +954,8 @@ public static class ScreenProbe
                             plan,
                             normSpace,
                             sw.Elapsed.TotalMilliseconds);
-                        res.FreshFrameAcquired = freshFrameAcquired;
                         GC.KeepAlive(absLease.Buffer);
-                        return res;
+                        return AttachMetadata(res);
                     }
                 }
 
@@ -513,18 +964,12 @@ public static class ScreenProbe
         }
         else
         {
-            normSpace = WindowManager.NormalizeCoordinateSpace(coordinateSpace, hasTargetApp: false);
-            if (normSpace != "screen")
-            {
-                throw new ArgumentException($"coordinate_space '{normSpace}' requires a target application ('app' or 'pid').");
-            }
-
             string targetDisplay = string.IsNullOrWhiteSpace(display) ? "1" : display.Trim();
-            if (ensureFreshAfterFocus)
-            {
-                freshFrameAcquired = WindowManager.EnsureFreshFrameForObservation(IntPtr.Zero, targetDisplay);
-            }
-            if (string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
+            bool useAbsoluteScreen =
+                string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase) ||
+                plan.NeedsProjectionBackToRequestedSpace;
+
+            if (useAbsoluteScreen)
             {
                 uint? dxgiTimeout = fastNonBlocking ? 0u : null;
                 if (DxgiCapture.TryAcquireRegionLease(minX, minY, bboxW, bboxH, IntPtr.Zero, dxgiTimeout, out var allLease))
@@ -540,9 +985,8 @@ public static class ScreenProbe
                             plan,
                             normSpace,
                             sw.Elapsed.TotalMilliseconds);
-                        res.FreshFrameAcquired = freshFrameAcquired;
                         GC.KeepAlive(allLease.Buffer);
-                        return res;
+                        return AttachMetadata(res);
                     }
                 }
 
@@ -572,9 +1016,8 @@ public static class ScreenProbe
                             plan,
                             normSpace,
                             sw.Elapsed.TotalMilliseconds);
-                        res.FreshFrameAcquired = freshFrameAcquired;
                         GC.KeepAlive(dispLease.Buffer);
-                        return res;
+                        return AttachMetadata(res);
                     }
                 }
 
@@ -590,8 +1033,7 @@ public static class ScreenProbe
         using (capturedBitmap)
         {
             var finalRes = EvaluateLockedBitmapWithPlan(capturedBitmap, plan, normSpace, sw);
-            finalRes.FreshFrameAcquired = freshFrameAcquired;
-            return finalRes;
+            return AttachMetadata(finalRes);
         }
     }
 
@@ -1014,8 +1456,33 @@ public static class ScreenProbe
                 rr.MatchRatio = Math.Round((double)matchCount / totalPixels, 4);
                 if (matchCount > 0)
                 {
-                    rr.CentroidX = Math.Round(matchSumX / matchCount, 2);
-                    rr.CentroidY = Math.Round(matchSumY / matchCount, 2);
+                    double rawCentroidX = matchSumX / matchCount;
+                    double rawCentroidY = matchSumY / matchCount;
+                    if (plan.NeedsProjectionBackToRequestedSpace)
+                    {
+                        int screenCx = plan.CaptureSpace == "screen"
+                            ? (int)Math.Round(rawCentroidX, MidpointRounding.AwayFromZero)
+                            : plan.BasisOriginX + (int)Math.Round(rawCentroidX, MidpointRounding.AwayFromZero);
+                        int screenCy = plan.CaptureSpace == "screen"
+                            ? (int)Math.Round(rawCentroidY, MidpointRounding.AwayFromZero)
+                            : plan.BasisOriginY + (int)Math.Round(rawCentroidY, MidpointRounding.AwayFromZero);
+                        (double projX, double projY) = CoordinateTransform.ProjectScreenToSpace(
+                            screenCx,
+                            screenCy,
+                            plan.RequestedSpace,
+                            plan.BasisOriginX,
+                            plan.BasisOriginY,
+                            plan.BasisContainerWidth,
+                            plan.BasisContainerHeight,
+                            plan.GetEffectiveProjectionBasis());
+                        rr.CentroidX = Math.Round(projX, 2);
+                        rr.CentroidY = Math.Round(projY, 2);
+                    }
+                    else
+                    {
+                        rr.CentroidX = Math.Round(rawCentroidX, 2);
+                        rr.CentroidY = Math.Round(rawCentroidY, 2);
+                    }
                 }
             }
 

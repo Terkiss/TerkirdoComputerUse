@@ -42,6 +42,8 @@ public sealed class TimesliceExecutionRequest
     public bool EnsureFreshAfterFocus { get; init; }
     public int HandoffGraceMs { get; init; } = TimesliceEngine.DefaultHandoffGraceMs;
     public IReadOnlyList<string>? HandoffReleaseKeys { get; init; }
+    public int? ExplicitImageWidth { get; init; }
+    public int? ExplicitImageHeight { get; init; }
     public required IReadOnlyList<TimesliceStep> Slices { get; init; }
 }
 
@@ -343,13 +345,15 @@ public static class TimesliceEngine
         }
         else
         {
-            normSpace = req.CoordinateSpace.Trim().ToLowerInvariant();
-            if (normSpace is not ("client" or "window" or "screen"))
+            if (!CoordinateTransform.TryNormalizeCoordinateSpace(req.CoordinateSpace, out normSpace))
             {
-                throw new UnsupportedWithModeException(
-                    $"Invalid coordinate_space '{req.CoordinateSpace}'. Supported options are: client, window, screen.");
+                throw new CoordinateTransformException(
+                    ProblemDetails.CoordinateOutOfRange(
+                        $"Invalid coordinate_space '{req.CoordinateSpace}'.",
+                        hint: "Use one of the allowed coordinate_space values.",
+                        allowed: CoordinateTransform.ValidCoordinateSpaces));
             }
-            if (!req.HasTargetApp && normSpace != "screen")
+            if (!req.HasTargetApp && normSpace is "client" or "window")
             {
                 throw new UnsupportedWithModeException(
                     $"coordinate_space '{normSpace}' requires a target application ('app' or 'pid').");
@@ -465,6 +469,18 @@ public static class TimesliceEngine
                 if (!double.IsFinite(absX) || !double.IsFinite(absY))
                 {
                     throw new InvalidSliceBoundsException($"slices[{i}] x and y must be finite numbers.");
+                }
+
+                if (normSpace is "normalized" or "vlm1000")
+                {
+                    double maxBound = normSpace == "vlm1000" ? 1000.0 : 1.0;
+                    if (absX < 0.0 || absX > maxBound || absY < 0.0 || absY > maxBound)
+                    {
+                        throw new CoordinateTransformException(
+                            ProblemDetails.CoordinateOutOfRange(
+                                $"slices[{i}] coordinate ({absX}, {absY}) is out of range for coordinate_space='{normSpace}' (expected [0, {maxBound}]).",
+                                hint: $"Provide x and y within [0, {maxBound}]."));
+                    }
                 }
             }
 
@@ -658,6 +674,44 @@ public static class TimesliceEngine
         var warnings = new List<string>(plan.InitialWarnings);
         bool? freshFrameAcquired = null;
 
+        bool anySliceHasAbs = false;
+        for (int i = 0; i < plan.Steps.Length; i++)
+        {
+            if (plan.Steps[i].HasAbsolutePosition)
+            {
+                anySliceHasAbs = true;
+                break;
+            }
+        }
+
+        bool usesTransformCoordSpace = plan.NormalizedCoordinateSpace is "image" or "normalized" or "vlm1000";
+        bool useFallbackBoundsOnly = SkipLiveWindowAndCursorSideEffectsForTests || FocusInterlock.ProbeOverride != null;
+
+        // Fail-closed pre-syscall coordinate validation BEFORE any FocusWindowIfNeeded, SetCursorPos, or OS input
+        if (anySliceHasAbs && usesTransformCoordSpace)
+        {
+            for (int i = 0; i < plan.Steps.Length; i++)
+            {
+                var stepCheck = plan.Steps[i];
+                if (!stepCheck.HasAbsolutePosition)
+                {
+                    continue;
+                }
+
+                _ = InputInjector.ResolvePointToScreen(
+                    stepCheck.AbsX,
+                    stepCheck.AbsY,
+                    plan.NormalizedCoordinateSpace,
+                    rootHwnd,
+                    targetPid,
+                    req.WindowBounds,
+                    req.SnapshotClientOnly,
+                    req.ExplicitImageWidth,
+                    req.ExplicitImageHeight,
+                    useFallbackBoundsOnly);
+            }
+        }
+
         bool hasSavedCursor = false;
         NativeMethods.POINT savedCursor = default;
         IntPtr savedForeground = IntPtr.Zero;
@@ -725,20 +779,10 @@ public static class TimesliceEngine
             freshFrameAcquired = WindowManager.EnsureFreshFrameForObservation(rootHwnd, null);
         }
 
-        // Resolve initial coordinate origin if any slice uses 2D (x, y)
-        bool anySliceHasAbs = false;
-        for (int i = 0; i < plan.Steps.Length; i++)
-        {
-            if (plan.Steps[i].HasAbsolutePosition)
-            {
-                anySliceHasAbs = true;
-                break;
-            }
-        }
-
+        // Resolve initial coordinate origin if any slice uses 2D (x, y) in window/client/screen space
         double originX = 0.0;
         double originY = 0.0;
-        if (anySliceHasAbs)
+        if (anySliceHasAbs && !usesTransformCoordSpace)
         {
             if (!TryResolveOriginForSliceSafe(
                     plan.NormalizedCoordinateSpace,
@@ -1021,7 +1065,7 @@ public static class TimesliceEngine
                             // Shift QPC epoch forward by total paused + fresh-frame ticks so subsequent slices never burst
                             epochTicks += (resumeDoneQpc - pauseStartQpc);
                             ActiveInputTracker.RefreshHoldDeadlines(holdSafetyTtlMs);
-                            if (anySliceHasAbs)
+                            if (anySliceHasAbs && !usesTransformCoordSpace)
                             {
                                 if (!TryResolveOriginForSliceSafe(
                                         plan.NormalizedCoordinateSpace,
@@ -1091,29 +1135,49 @@ public static class TimesliceEngine
                 int sliceScreenY = lastCursorScreenY;
                 if (step.HasAbsolutePosition)
                 {
-                    if (req.HasTargetApp && plan.NormalizedCoordinateSpace != "screen")
+                    if (usesTransformCoordSpace)
                     {
-                        if (!TryResolveOriginForSliceSafe(
-                                plan.NormalizedCoordinateSpace,
-                                rootHwnd,
-                                targetPid,
-                                plan.IsAppPost,
-                                req.WindowBounds,
-                                out originX,
-                                out originY,
-                                out string? sliceOriginStatus,
-                                out string? sliceOriginErr))
+                        var resolvedSlicePt = InputInjector.ResolvePointToScreen(
+                            step.AbsX,
+                            step.AbsY,
+                            plan.NormalizedCoordinateSpace,
+                            rootHwnd,
+                            targetPid,
+                            req.WindowBounds,
+                            req.SnapshotClientOnly,
+                            req.ExplicitImageWidth,
+                            req.ExplicitImageHeight,
+                            useFallbackBoundsOnly);
+                        sliceScreenX = resolvedSlicePt.ScreenX;
+                        sliceScreenY = resolvedSlicePt.ScreenY;
+                    }
+                    else
+                    {
+                        if (req.HasTargetApp && plan.NormalizedCoordinateSpace != "screen")
                         {
-                            _ = ActiveInputTracker.ReleaseSubset();
-                            activeSet.Clear();
-                            status = sliceOriginStatus!;
-                            errorDetail = sliceOriginErr;
-                            break;
+                            if (!TryResolveOriginForSliceSafe(
+                                    plan.NormalizedCoordinateSpace,
+                                    rootHwnd,
+                                    targetPid,
+                                    plan.IsAppPost,
+                                    req.WindowBounds,
+                                    out originX,
+                                    out originY,
+                                    out string? sliceOriginStatus,
+                                    out string? sliceOriginErr))
+                            {
+                                _ = ActiveInputTracker.ReleaseSubset();
+                                activeSet.Clear();
+                                status = sliceOriginStatus!;
+                                errorDetail = sliceOriginErr;
+                                break;
+                            }
                         }
+
+                        sliceScreenX = (int)Math.Round(originX + step.AbsX);
+                        sliceScreenY = (int)Math.Round(originY + step.AbsY);
                     }
 
-                    sliceScreenX = (int)Math.Round(originX + step.AbsX);
-                    sliceScreenY = (int)Math.Round(originY + step.AbsY);
                     lastCursorScreenX = sliceScreenX;
                     lastCursorScreenY = sliceScreenY;
                 }

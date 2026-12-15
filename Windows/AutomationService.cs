@@ -486,7 +486,12 @@ public sealed class AutomationService : IDisposable
         double? regionWidth = null,
         double? regionHeight = null,
         bool clientOnly = false,
-        int? pid = null)
+        int? pid = null,
+        bool includeCursor = true,
+        bool? drawCursor = null,
+        string? captureBackend = null,
+        string? formatOverride = null,
+        int? maxDimensionOverride = null)
     {
         if (!string.IsNullOrWhiteSpace(windowPlacement) &&
             !string.Equals(windowPlacement.Trim(), "keep", StringComparison.OrdinalIgnoreCase))
@@ -500,6 +505,10 @@ public sealed class AutomationService : IDisposable
         }
 
         bool hasRegion = ScreenCapture.ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight, "region_");
+        if (includeScreenshot)
+        {
+            _ = ScreenCapture.ResolveRequestedCaptureBackend(captureBackend);
+        }
 
         NativeMethods.EnsurePerMonitorDpiAwareness();
 
@@ -531,17 +540,25 @@ public sealed class AutomationService : IDisposable
             : null;
 
         // Capture screenshot on a background thread concurrently with UIA tree traversal
-        string screenshotMimeType = "image/png";
-        Task<string?>? screenshotTask = includeScreenshot
-            ? Task.Run(() => ScreenCapture.CaptureWindowImageBase64(
-                bounds,
-                hwnd,
-                out screenshotMimeType,
-                regionX,
-                regionY,
-                regionWidth,
-                regionHeight,
-                clientOnly: clientOnly))
+        Task<(string? Base64, string MimeType, ScreenCaptureMetadata Metadata)>? screenshotTask = includeScreenshot
+            ? Task.Run(() =>
+            {
+                string? b64 = ScreenCapture.CaptureWindowImageBase64(
+                    bounds,
+                    hwnd,
+                    out string mime,
+                    out ScreenCaptureMetadata meta,
+                    regionX,
+                    regionY,
+                    regionWidth,
+                    regionHeight,
+                    formatOverride,
+                    maxDimensionOverride,
+                    clientOnly,
+                    captureBackend,
+                    drawCursor);
+                return (b64, mime, meta);
+            })
             : null;
 
         var elementCache = new Dictionary<int, AutomationElement>();
@@ -579,7 +596,38 @@ public sealed class AutomationService : IDisposable
             InvalidateElementCache(query, process);
         }
 
-        string? screenshot = screenshotTask != null ? screenshotTask.GetAwaiter().GetResult() : null;
+        string? screenshot = null;
+        string screenshotMimeType = "image/png";
+        ScreenCaptureMetadata screenshotMeta = default;
+        bool hasScreenshot = false;
+
+        if (screenshotTask != null)
+        {
+            var shot = screenshotTask.GetAwaiter().GetResult();
+            screenshot = shot.Base64;
+            screenshotMimeType = shot.MimeType;
+            screenshotMeta = shot.Metadata;
+            hasScreenshot = !string.IsNullOrEmpty(screenshot);
+        }
+
+        string snapshotSpace = clientOnly ? "client" : "window";
+        CursorState? cursorState = null;
+        if (includeCursor)
+        {
+            CaptureCoordinateBasis? basis = null;
+            if (hwnd != IntPtr.Zero)
+            {
+                ScreenCapture.TryResolveWindowProcessIdentity(hwnd, out int resolvedPid, out long creationFt);
+                _ = InputInjector.TryLookupCoordinateBasis(hwnd, resolvedPid > 0 ? resolvedPid : process.Id, creationFt, out basis);
+            }
+
+            cursorState = CursorService.GetCursorState(
+                coordinateSpace: snapshotSpace,
+                targetWindowBounds: bounds,
+                targetClientBounds: clientBounds,
+                basis: basis,
+                drawn: hasScreenshot && screenshotMeta.CursorDrawn);
+        }
 
         var snapshot = new AppSnapshot
         {
@@ -595,7 +643,7 @@ public sealed class AutomationService : IDisposable
             ClientBounds = clientBounds,
             ClientOffset = clientOffset,
             ClientOnly = clientOnly,
-            CoordinateSpace = clientOnly ? "client" : "window",
+            CoordinateSpace = snapshotSpace,
             IsMinimized = isMinimized,
             IsMaximized = isMaximized,
             IsForeground = isForeground,
@@ -603,16 +651,146 @@ public sealed class AutomationService : IDisposable
             ScreenshotPngBase64 = screenshot,
             ScreenshotMimeType = screenshotMimeType,
             ScreenshotOmitted = !includeScreenshot,
-            ScreenshotUnavailable = includeScreenshot && string.IsNullOrEmpty(screenshot),
+            ScreenshotUnavailable = includeScreenshot && !hasScreenshot,
             AccessibilityOmitted = !includeAx,
             TreeLines = lines,
             FocusedSummary = focusedSummary,
             SelectedText = selectedText,
-            Elements = records
+            Elements = records,
+            CaptureWidth = hasScreenshot ? screenshotMeta.CaptureWidth : null,
+            CaptureHeight = hasScreenshot ? screenshotMeta.CaptureHeight : null,
+            ImageWidth = hasScreenshot ? screenshotMeta.ImageWidth : null,
+            ImageHeight = hasScreenshot ? screenshotMeta.ImageHeight : null,
+            ScaleX = hasScreenshot ? screenshotMeta.ScaleX : null,
+            ScaleY = hasScreenshot ? screenshotMeta.ScaleY : null,
+            CaptureBackend = hasScreenshot ? screenshotMeta.CaptureBackend : null,
+            CaptureBackendFallbackReason = hasScreenshot ? screenshotMeta.CaptureBackendFallbackReason : null,
+            Cursor = cursorState,
+            CursorDrawn = hasScreenshot ? screenshotMeta.CursorDrawn : (includeCursor ? false : null)
         };
 
         RememberSnapshot(query, snapshot, elementCache);
         return snapshot;
+    }
+
+    public byte[]? CaptureWindowScreenshotBytes(
+        string? app,
+        int? pid,
+        out string mimeType,
+        out ScreenCaptureMetadata metadata,
+        double? regionX = null,
+        double? regionY = null,
+        double? regionWidth = null,
+        double? regionHeight = null,
+        string? formatOverride = null,
+        int? maxDimensionOverride = null,
+        bool clientOnly = false,
+        string? captureBackend = null,
+        bool? drawCursor = null,
+        bool ensureFreshAfterFocus = false)
+    {
+        NativeMethods.EnsurePerMonitorDpiAwareness();
+        var process = ResolveApp(app, pid);
+        IntPtr hwnd = WindowManager.GetTargetHwnd(process);
+        if (hwnd == IntPtr.Zero) hwnd = process.MainWindowHandle;
+
+        if (ensureFreshAfterFocus)
+        {
+            _ = WindowManager.EnsureFreshFrameForObservation(hwnd, null);
+        }
+
+        var bounds = GetWindowBounds(process, null, hwnd);
+        return ScreenCapture.CaptureWindowImageBytes(
+            bounds,
+            hwnd,
+            out mimeType,
+            out metadata,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            formatOverride,
+            maxDimensionOverride,
+            clientOnly,
+            captureBackend,
+            drawCursor);
+    }
+
+    public CursorState GetCursorState(
+        string? app = null,
+        int? pid = null,
+        string? display = null,
+        string? coordinateSpace = null)
+    {
+        NativeMethods.EnsurePerMonitorDpiAwareness();
+        bool hasTargetApp = !string.IsNullOrWhiteSpace(app) || pid.HasValue;
+        string defaultSpace = hasTargetApp ? "client" : "screen";
+        string resolvedSpace = CoordinateTransform.ParseCoordinateSpace(coordinateSpace, defaultSpace);
+
+        if (hasTargetApp)
+        {
+            var process = ResolveApp(app, pid);
+            IntPtr hwnd = WindowManager.GetTargetHwnd(process);
+            if (hwnd == IntPtr.Zero) hwnd = process.MainWindowHandle;
+
+            Frame? windowBounds = GetWindowBounds(process, null, hwnd);
+            Frame? clientBounds = hwnd != IntPtr.Zero ? WindowManager.GetClientScreenBounds(hwnd) : null;
+
+            CaptureCoordinateBasis? basis = null;
+            if (hwnd != IntPtr.Zero)
+            {
+                ScreenCapture.TryResolveWindowProcessIdentity(hwnd, out int resolvedPid, out long creationFt);
+                _ = InputInjector.TryLookupCoordinateBasis(hwnd, resolvedPid > 0 ? resolvedPid : process.Id, creationFt, out basis);
+            }
+
+            return CursorService.GetCursorState(
+                coordinateSpace: resolvedSpace,
+                targetWindowBounds: windowBounds,
+                targetClientBounds: clientBounds,
+                basis: basis,
+                drawn: false);
+        }
+
+        if (resolvedSpace is "window" or "client")
+        {
+            throw new CoordinateTransformException(
+                ProblemDetails.CoordinateOutOfRange(
+                    $"coordinate_space '{resolvedSpace}' requires a target application ('app' or 'pid').",
+                    hint: "Provide 'app' or 'pid', or use coordinate_space='screen', 'image', 'normalized', or 'vlm1000'.",
+                    allowed: ["screen", "image", "normalized", "vlm1000"]));
+        }
+
+        CaptureCoordinateBasis? screenBasis = CoordinateTransform.TryGetScreenBasis(out var sb) ? sb : null;
+        Frame? displayBounds = null;
+        if (!string.IsNullOrWhiteSpace(display) &&
+            !string.Equals(display.Trim(), "all", StringComparison.OrdinalIgnoreCase))
+        {
+            ScreenCapture.ResolveScreenCaptureRect(
+                display.Trim(),
+                null,
+                null,
+                null,
+                null,
+                out int dispX,
+                out int dispY,
+                out int dispW,
+                out int dispH,
+                out _,
+                out _,
+                out _,
+                buildRegionFrame: false);
+            if (!screenBasis.HasValue)
+            {
+                displayBounds = new Frame(dispX, dispY, dispW, dispH);
+            }
+        }
+
+        return CursorService.GetCursorState(
+            coordinateSpace: resolvedSpace,
+            targetWindowBounds: displayBounds,
+            targetClientBounds: null,
+            basis: screenBasis,
+            drawn: false);
     }
 
     private static int? ResolveStrictPid(string? app, int? pid)

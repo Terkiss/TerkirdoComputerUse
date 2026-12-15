@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using TerkirdoComputer.Core;
+using TerkirdoComputer.Rest;
 
 [assembly: InternalsVisibleTo("TerkirdoComputer.Tests")]
 
@@ -27,6 +28,268 @@ public static class InputInjector
             X = (int)Math.Round(windowBounds.X + localFrame.X + (localFrame.Width / 2.0)),
             Y = (int)Math.Round(windowBounds.Y + localFrame.Y + (localFrame.Height / 2.0))
         };
+    }
+
+    internal static bool TryGetProcessCreationFileTime(int pid, out long creationFileTime)
+    {
+        creationFileTime = 0;
+        if (pid <= 0)
+        {
+            return false;
+        }
+
+        IntPtr hProcess = NativeMethods.OpenProcess(
+            NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION,
+            bInheritHandle: false,
+            pid);
+        if (hProcess == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            return NativeMethods.GetProcessTimes(hProcess, out creationFileTime, out _, out _, out _);
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(hProcess);
+        }
+    }
+
+    private static void GetVirtualScreenMetrics(out int vX, out int vY, out int vW, out int vH)
+    {
+        vX = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+        vY = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+        vW = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
+        vH = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+        if (vW <= 0 || vH <= 0)
+        {
+            vX = 0;
+            vY = 0;
+            vW = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSCREEN);
+            vH = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSCREEN);
+            if (vW <= 0) vW = 1920;
+            if (vH <= 0) vH = 1080;
+        }
+    }
+
+    internal static bool TryLookupCoordinateBasis(
+        IntPtr hwnd,
+        int targetPid,
+        long targetCreationFileTime,
+        out CaptureCoordinateBasis? basis)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            if (CoordinateTransform.TryGetScreenBasis(out var screenBasis))
+            {
+                basis = screenBasis;
+                return true;
+            }
+            basis = null;
+            return false;
+        }
+
+        int effectivePid = targetPid;
+        if (effectivePid <= 0 && NativeMethods.IsWindow(hwnd))
+        {
+            _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint ownerPid);
+            effectivePid = unchecked((int)ownerPid);
+        }
+
+        long creationFt = targetCreationFileTime;
+        if (creationFt == 0 && effectivePid > 0)
+        {
+            _ = TryGetProcessCreationFileTime(effectivePid, out creationFt);
+        }
+
+        if (CoordinateTransform.TryGetBasis(effectivePid, hwnd, creationFt, out var winBasis))
+        {
+            basis = winBasis;
+            return true;
+        }
+
+        basis = null;
+        return false;
+    }
+
+    internal static bool TryGetLiveContainerGeometry(
+        string normSpace,
+        IntPtr hwnd,
+        Frame? windowBounds,
+        bool snapshotClientOnly,
+        CaptureCoordinateBasis? basis,
+        bool useFallbackBoundsOnly,
+        out int originX,
+        out int originY,
+        out int containerWidth,
+        out int containerHeight)
+    {
+        string baseSpace = normSpace;
+        if (normSpace is "image" or "normalized" or "vlm1000")
+        {
+            if (basis.HasValue && !string.IsNullOrEmpty(basis.Value.BaseSpace))
+            {
+                string rawBase = basis.Value.BaseSpace;
+                if (string.Equals(rawBase, "client", StringComparison.OrdinalIgnoreCase))
+                {
+                    baseSpace = "client";
+                }
+                else if (string.Equals(rawBase, "window", StringComparison.OrdinalIgnoreCase))
+                {
+                    baseSpace = "window";
+                }
+                else if (string.Equals(rawBase, "screen", StringComparison.OrdinalIgnoreCase))
+                {
+                    baseSpace = "screen";
+                }
+                else
+                {
+                    baseSpace = rawBase.Trim().ToLowerInvariant();
+                }
+            }
+            else if (hwnd == IntPtr.Zero)
+            {
+                baseSpace = "screen";
+            }
+            else
+            {
+                baseSpace = snapshotClientOnly ? "client" : "window";
+            }
+        }
+
+        if (baseSpace == "screen")
+        {
+            GetVirtualScreenMetrics(out int vX, out int vY, out int vW, out int vH);
+            if (normSpace == "screen")
+            {
+                originX = 0;
+                originY = 0;
+            }
+            else
+            {
+                originX = vX;
+                originY = vY;
+            }
+            containerWidth = vW;
+            containerHeight = vH;
+            return true;
+        }
+
+        if (baseSpace == "client")
+        {
+            if (!useFallbackBoundsOnly && hwnd != IntPtr.Zero && NativeMethods.TryGetClientScreenRect(hwnd, out var cr))
+            {
+                originX = cr.Left;
+                originY = cr.Top;
+                containerWidth = cr.Right - cr.Left;
+                containerHeight = cr.Bottom - cr.Top;
+                return containerWidth > 0 && containerHeight > 0;
+            }
+
+            if (windowBounds != null && windowBounds.Width > 0 && windowBounds.Height > 0)
+            {
+                originX = (int)Math.Round(windowBounds.X);
+                originY = (int)Math.Round(windowBounds.Y);
+                containerWidth = (int)Math.Round(windowBounds.Width);
+                containerHeight = (int)Math.Round(windowBounds.Height);
+                return containerWidth > 0 && containerHeight > 0;
+            }
+
+            originX = 0;
+            originY = 0;
+            containerWidth = 0;
+            containerHeight = 0;
+            return false;
+        }
+
+        // "window"
+        if (!useFallbackBoundsOnly && hwnd != IntPtr.Zero && NativeMethods.TryGetWindowScreenRect(hwnd, out var wr))
+        {
+            originX = wr.Left;
+            originY = wr.Top;
+            containerWidth = wr.Right - wr.Left;
+            containerHeight = wr.Bottom - wr.Top;
+            return containerWidth > 0 && containerHeight > 0;
+        }
+
+        if (windowBounds != null && windowBounds.Width > 0 && windowBounds.Height > 0)
+        {
+            originX = (int)Math.Round(windowBounds.X);
+            originY = (int)Math.Round(windowBounds.Y);
+            containerWidth = (int)Math.Round(windowBounds.Width);
+            containerHeight = (int)Math.Round(windowBounds.Height);
+            return containerWidth > 0 && containerHeight > 0;
+        }
+
+        originX = 0;
+        originY = 0;
+        containerWidth = 0;
+        containerHeight = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves a point in any of the 6 coordinate spaces (window, client, screen, image, normalized, vlm1000)
+    /// to absolute virtual-screen coordinates. Throws <see cref="CoordinateTransformException"/> (HTTP 400/409)
+    /// fail-closed before any OS input syscall occurs.
+    /// </summary>
+    public static ResolvedScreenPoint ResolvePointToScreen(
+        double x,
+        double y,
+        string? coordinateSpace,
+        IntPtr hwnd,
+        int targetPid = 0,
+        Frame? windowBounds = null,
+        bool snapshotClientOnly = false,
+        int? explicitImageWidth = null,
+        int? explicitImageHeight = null,
+        bool useFallbackBoundsOnly = false)
+    {
+        string defaultSpace = hwnd != IntPtr.Zero ? (snapshotClientOnly ? "client" : "window") : "screen";
+        string normSpace = CoordinateTransform.ParseCoordinateSpace(coordinateSpace, defaultSpace);
+
+        TryLookupCoordinateBasis(hwnd, targetPid, targetCreationFileTime: 0, out var basis);
+
+        if (!TryGetLiveContainerGeometry(
+                normSpace,
+                hwnd,
+                windowBounds,
+                snapshotClientOnly,
+                basis,
+                useFallbackBoundsOnly,
+                out int originX,
+                out int originY,
+                out int liveW,
+                out int liveH))
+        {
+            if (!useFallbackBoundsOnly && hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd) && NativeMethods.IsIconic(hwnd))
+            {
+                throw new CoordinateTransformException(
+                    ProblemDetails.WindowMinimized(
+                        $"Target window is minimized (iconic) and cannot resolve coordinate_space='{normSpace}'.",
+                        hint: "Restore the window before sending target-relative coordinates."));
+            }
+
+            throw new CoordinateTransformException(
+                ProblemDetails.CoordinateOutOfRange(
+                    $"Target container geometry is unavailable for coordinate_space='{normSpace}'.",
+                    hint: "Provide a valid visible target window or use coordinate_space='screen'.",
+                    allowed: CoordinateTransform.ValidCoordinateSpaces));
+        }
+
+        return CoordinateTransform.ResolvePointToScreen(
+            x,
+            y,
+            normSpace,
+            originX,
+            originY,
+            liveW,
+            liveH,
+            basis,
+            explicitImageWidth,
+            explicitImageHeight);
     }
 
     internal static (int NormX, int NormY, uint MoveFlags) NormalizeScreenPointForSendInput(int screenX, int screenY)
@@ -619,7 +882,12 @@ public static class InputInjector
         int? holdMs = null,
         double? coordOriginX = null,
         double? coordOriginY = null,
-        HumanizeProfile humanize = HumanizeProfile.None)
+        HumanizeProfile humanize = HumanizeProfile.None,
+        string? coordinateSpace = null,
+        bool snapshotClientOnly = false,
+        int? explicitImageWidth = null,
+        int? explicitImageHeight = null,
+        int targetPid = 0)
     {
         string method = string.IsNullOrWhiteSpace(clickMethod) ? "auto" : clickMethod.Trim().ToLowerInvariant();
         string normState = NormalizeButtonState(buttonState);
@@ -629,8 +897,6 @@ public static class InputInjector
         {
             throw new ArgumentException("hold_ms must be between 0 and 60000.");
         }
-
-        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         if (method == "accessibility")
         {
@@ -646,6 +912,7 @@ public static class InputInjector
             {
                 throw new InvalidOperationException($"click_method 'accessibility' does not support mouse_button '{mouseButton}'");
             }
+            _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
             if (!TryPreferredClick(automationElement))
             {
                 throw new InvalidOperationException("click_method 'accessibility' could not click the requested element");
@@ -658,11 +925,26 @@ public static class InputInjector
             throw new NotSupportedException("click_method 'sky_click' is not supported on Windows");
         }
 
+        // Fail-closed 6-value coordinate_space resolution strictly BEFORE any handoff drain or OS syscall
         NativeMethods.POINT point;
         if (elementRecord?.Frame != null && windowBounds != null)
         {
             var p = GetScreenPoint(elementRecord.Frame, windowBounds);
             point = p ?? new NativeMethods.POINT { X = (int)Math.Round(windowBounds.X + (x ?? 0)), Y = (int)Math.Round(windowBounds.Y + (y ?? 0)) };
+        }
+        else if (!string.IsNullOrWhiteSpace(coordinateSpace) && x.HasValue && y.HasValue)
+        {
+            var resolved = ResolvePointToScreen(
+                x.Value,
+                y.Value,
+                coordinateSpace,
+                hwnd,
+                targetPid,
+                windowBounds,
+                snapshotClientOnly,
+                explicitImageWidth,
+                explicitImageHeight);
+            point = new NativeMethods.POINT { X = resolved.ScreenX, Y = resolved.ScreenY };
         }
         else if (coordOriginX.HasValue && coordOriginY.HasValue && x.HasValue && y.HasValue)
         {
@@ -703,6 +985,8 @@ public static class InputInjector
         {
             throw new InvalidOperationException("click requires either element_index or x/y coordinates");
         }
+
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         int? effectiveHoldMs = holdMs;
         if (humanize != HumanizeProfile.None && normState == "click")
@@ -781,7 +1065,12 @@ public static class InputInjector
         string? method = null,
         double? coordOriginX = null,
         double? coordOriginY = null,
-        HumanizeProfile humanize = HumanizeProfile.None)
+        HumanizeProfile humanize = HumanizeProfile.None,
+        string? coordinateSpace = null,
+        bool snapshotClientOnly = false,
+        int? explicitImageWidth = null,
+        int? explicitImageHeight = null,
+        int targetPid = 0)
     {
         if (steps < 1 || steps > 240)
         {
@@ -814,10 +1103,10 @@ public static class InputInjector
         }
 
         int inputSize = Marshal.SizeOf<NativeMethods.INPUT>();
-        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         if (hasRelative)
         {
+            _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
             if (normMethod == "app_post")
             {
                 throw new ArgumentException("Relative delta_x/delta_y 3D camera movement requires hardware, global, auto, or stealth method (not app_post).");
@@ -905,10 +1194,32 @@ public static class InputInjector
             throw new ArgumentException("x and y coordinates must be finite numbers.");
         }
 
-        double baseOriginX = coordOriginX ?? windowBounds?.X ?? 0.0;
-        double baseOriginY = coordOriginY ?? windowBounds?.Y ?? 0.0;
-        int targetScreenX = (int)Math.Round(baseOriginX + x.Value);
-        int targetScreenY = (int)Math.Round(baseOriginY + y.Value);
+        int targetScreenX;
+        int targetScreenY;
+        if (!string.IsNullOrWhiteSpace(coordinateSpace))
+        {
+            var resolvedMove = ResolvePointToScreen(
+                x.Value,
+                y.Value,
+                coordinateSpace,
+                hwnd,
+                targetPid,
+                windowBounds,
+                snapshotClientOnly,
+                explicitImageWidth,
+                explicitImageHeight);
+            targetScreenX = resolvedMove.ScreenX;
+            targetScreenY = resolvedMove.ScreenY;
+        }
+        else
+        {
+            double baseOriginX = coordOriginX ?? windowBounds?.X ?? 0.0;
+            double baseOriginY = coordOriginY ?? windowBounds?.Y ?? 0.0;
+            targetScreenX = (int)Math.Round(baseOriginX + x.Value);
+            targetScreenY = (int)Math.Round(baseOriginY + y.Value);
+        }
+
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         bool useBackgroundPost = normMethod == "app_post" ||
                                  (normMethod == "auto" && hwnd != IntPtr.Zero && !TestEnvFlagEnabled("OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS"));
@@ -1064,7 +1375,10 @@ public static class InputInjector
         string? method = null,
         string? mouseButton = null,
         bool holdButton = false,
-        HumanizeProfile humanize = HumanizeProfile.None)
+        HumanizeProfile humanize = HumanizeProfile.None,
+        int? explicitImageWidth = null,
+        int? explicitImageHeight = null,
+        int targetPid = 0)
     {
         if (waypoints == null || waypoints.Count < 1 || waypoints.Count > 2400)
         {
@@ -1104,8 +1418,8 @@ public static class InputInjector
         }
 
         bool hasTargetApp = hwnd != IntPtr.Zero;
-        string normSpace = WindowManager.NormalizeCoordinateSpace(coordinateSpace, hasTargetApp, snapshotClientOnly);
-        var (originX, originY) = WindowManager.ResolveCoordinateOrigin(normSpace, hwnd, windowBounds);
+        string defaultSpace = hasTargetApp ? (snapshotClientOnly ? "client" : "window") : "screen";
+        string normSpace = CoordinateTransform.ParseCoordinateSpace(coordinateSpace, defaultSpace);
 
         bool useBackgroundPost = normMethod == "app_post" ||
                                  (normMethod == "auto" && hwnd != IntPtr.Zero && !TestEnvFlagEnabled("OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS"));
@@ -1115,16 +1429,39 @@ public static class InputInjector
             throw new ArgumentException($"follow_trajectory with method '{normMethod}' requires a target application ('app' or 'pid').");
         }
 
-        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
-
+        // Fail-closed pre-syscall resolution of ALL waypoints before any handoff drain or OS input
         int count = waypoints.Count;
         var screenXs = new int[count];
         var screenYs = new int[count];
-        for (int i = 0; i < count; i++)
+        if (normSpace is "window" or "client" or "screen")
         {
-            screenXs[i] = (int)Math.Round(originX + waypoints[i].X);
-            screenYs[i] = (int)Math.Round(originY + waypoints[i].Y);
+            var (originX, originY) = WindowManager.ResolveCoordinateOrigin(normSpace, hwnd, windowBounds);
+            for (int i = 0; i < count; i++)
+            {
+                screenXs[i] = (int)Math.Round(originX + waypoints[i].X);
+                screenYs[i] = (int)Math.Round(originY + waypoints[i].Y);
+            }
         }
+        else
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var resolvedWp = ResolvePointToScreen(
+                    waypoints[i].X,
+                    waypoints[i].Y,
+                    normSpace,
+                    hwnd,
+                    targetPid,
+                    windowBounds,
+                    snapshotClientOnly,
+                    explicitImageWidth,
+                    explicitImageHeight);
+                screenXs[i] = resolvedWp.ScreenX;
+                screenYs[i] = resolvedWp.ScreenY;
+            }
+        }
+
+        _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
 
         // If humanize was explicitly requested on follow_trajectory, apply subtle spatial micro-jitter to intermediate
         // waypoints while keeping waypoint[0] and waypoint[^1] 100% exact (0.0px endpoint error).
@@ -1505,6 +1842,114 @@ public static class InputInjector
         catch
         {
             return false;
+        }
+    }
+
+    public static void Scroll(
+        IntPtr hwnd,
+        Frame? windowBounds,
+        double x,
+        double y,
+        string direction,
+        double pages,
+        string? scrollMethod = null,
+        string? coordinateSpace = null,
+        bool snapshotClientOnly = false,
+        int? explicitImageWidth = null,
+        int? explicitImageHeight = null,
+        int targetPid = 0)
+    {
+        string normMethod = string.IsNullOrWhiteSpace(scrollMethod) ? "auto" : scrollMethod.Trim().ToLowerInvariant();
+        if (normMethod is not ("auto" or "app_post" or "stealth" or "global" or "hardware"))
+        {
+            throw new ArgumentException($"Invalid scroll_method '{scrollMethod}'. Valid options are: auto, app_post, stealth, global, hardware.");
+        }
+
+        var resolved = ResolvePointToScreen(
+            x,
+            y,
+            coordinateSpace,
+            hwnd,
+            targetPid,
+            windowBounds,
+            snapshotClientOnly,
+            explicitImageWidth,
+            explicitImageHeight);
+
+        if (normMethod is "hardware" or "global")
+        {
+            SendHardwareScroll(hwnd, resolved.ScreenX, resolved.ScreenY, direction, pages, stealth: false);
+        }
+        else if (normMethod == "stealth")
+        {
+            SendHardwareScroll(hwnd, resolved.ScreenX, resolved.ScreenY, direction, pages, stealth: true);
+        }
+        else
+        {
+            SendScroll(hwnd, resolved.ScreenX, resolved.ScreenY, direction, pages);
+        }
+    }
+
+    public static void Drag(
+        IntPtr hwnd,
+        Frame? windowBounds,
+        double fromX,
+        double fromY,
+        double toX,
+        double toY,
+        int durationMs = 80,
+        string? dragMethod = null,
+        string? coordinateSpace = null,
+        bool snapshotClientOnly = false,
+        HumanizeProfile humanize = HumanizeProfile.None,
+        int? explicitImageWidth = null,
+        int? explicitImageHeight = null,
+        int targetPid = 0)
+    {
+        if (durationMs < 0 || durationMs > 10_000)
+        {
+            throw new ArgumentException("duration_ms must be between 0 and 10000.");
+        }
+
+        string normMethod = string.IsNullOrWhiteSpace(dragMethod) ? "auto" : dragMethod.Trim().ToLowerInvariant();
+        if (normMethod is not ("auto" or "app_post" or "stealth" or "global" or "hardware"))
+        {
+            throw new ArgumentException($"Invalid drag_method '{dragMethod}'. Valid options are: auto, app_post, stealth, global, hardware.");
+        }
+
+        // Fail-closed pre-syscall resolution of both endpoints before any OS input
+        var fromResolved = ResolvePointToScreen(
+            fromX,
+            fromY,
+            coordinateSpace,
+            hwnd,
+            targetPid,
+            windowBounds,
+            snapshotClientOnly,
+            explicitImageWidth,
+            explicitImageHeight);
+        var toResolved = ResolvePointToScreen(
+            toX,
+            toY,
+            coordinateSpace,
+            hwnd,
+            targetPid,
+            windowBounds,
+            snapshotClientOnly,
+            explicitImageWidth,
+            explicitImageHeight);
+
+        if (normMethod is "hardware" or "global")
+        {
+            SendHardwareDrag(hwnd, fromResolved.ScreenX, fromResolved.ScreenY, toResolved.ScreenX, toResolved.ScreenY, durationMs, stealth: false, humanize: humanize);
+        }
+        else if (normMethod == "stealth")
+        {
+            SendHardwareDrag(hwnd, fromResolved.ScreenX, fromResolved.ScreenY, toResolved.ScreenX, toResolved.ScreenY, durationMs, stealth: true, humanize: humanize);
+        }
+        else
+        {
+            SendDrag(hwnd, fromResolved.ScreenX, fromResolved.ScreenY, toResolved.ScreenX, toResolved.ScreenY, durationMs, humanize: humanize);
         }
     }
 
@@ -2040,6 +2485,28 @@ public static class InputInjector
             .Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace("\r", "\n", StringComparison.Ordinal);
 
+        // Snapshot target edit control handle & initial length prior to SendInput so we can wait for
+        // slow WinUI 3 RichEditD2DPT (~150 chars/s) to finish draining queued KEYEVENTF_UNICODE events.
+        IntPtr drainEditHwnd = IntPtr.Zero;
+        bool drainIsRichEdit = false;
+        int initialEditLen = -1;
+        if (sendInputOverride == null && hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd))
+        {
+            IntPtr candidateEdit = NativeMethods.FindInputTargetHwnd(hwnd);
+            if (candidateEdit != IntPtr.Zero && NativeMethods.IsWindow(candidateEdit))
+            {
+                var drainClsSb = new System.Text.StringBuilder(128);
+                NativeMethods.GetClassName(candidateEdit, drainClsSb, drainClsSb.Capacity);
+                string drainCls = drainClsSb.ToString();
+                if (NativeMethods.IsEditControlClassName(drainCls))
+                {
+                    drainEditHwnd = candidateEdit;
+                    drainIsRichEdit = drainCls.Contains("RichEdit", StringComparison.OrdinalIgnoreCase);
+                    initialEditLen = TryGetEditTextLength(drainEditHwnd);
+                }
+            }
+        }
+
         uint returnScan = GetScanCode(0x0D);
         uint tabScan = GetScanCode(0x09);
         bool allowRetry = hwnd != IntPtr.Zero;
@@ -2161,6 +2628,122 @@ public static class InputInjector
                 PrecisionTimer.WaitMs(delayMs);
             }
         }
+
+        if (sendInputOverride == null && hwnd != IntPtr.Zero)
+        {
+            WaitForTargetInputQueueDrain(hwnd, drainEditHwnd, drainIsRichEdit, initialEditLen, normalizedText.Length);
+        }
+    }
+
+    private static int TryGetEditTextLength(IntPtr editHwnd)
+    {
+        if (editHwnd == IntPtr.Zero || !NativeMethods.IsWindow(editHwnd))
+        {
+            return -1;
+        }
+
+        IntPtr ok = NativeMethods.SendMessageTimeout(
+            editHwnd,
+            NativeMethods.WM_GETTEXTLENGTH,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            NativeMethods.SMTO_ABORTIFHUNG,
+            40,
+            out IntPtr lenResult);
+
+        return ok != IntPtr.Zero ? unchecked((int)lenResult.ToInt64()) : -1;
+    }
+
+    private static void WaitForTargetInputQueueDrain(
+        IntPtr rootHwnd,
+        IntPtr editHwnd,
+        bool isRichEdit,
+        int initialEditLen,
+        int expectedCharCount)
+    {
+        if (expectedCharCount <= 0 || rootHwnd == IntPtr.Zero || !NativeMethods.IsWindow(rootHwnd))
+        {
+            return;
+        }
+
+        if (editHwnd == IntPtr.Zero || !NativeMethods.IsWindow(editHwnd))
+        {
+            _ = NativeMethods.SendMessageTimeout(
+                rootHwnd,
+                NativeMethods.WM_NULL,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                NativeMethods.SMTO_ABORTIFHUNG,
+                30,
+                out _);
+            return;
+        }
+
+        _ = NativeMethods.SendMessageTimeout(
+            editHwnd,
+            NativeMethods.WM_NULL,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            NativeMethods.SMTO_ABORTIFHUNG,
+            40,
+            out _);
+
+        int maxDrainMs = isRichEdit
+            ? Math.Clamp(120 + (expectedCharCount * 10), 150, 2000)
+            : Math.Clamp(40 + (expectedCharCount * 2), 40, 400);
+        int quietWindowMs = isRichEdit ? 120 : 30;
+
+        double ticksPerMs = Stopwatch.Frequency / 1000.0;
+        long startQpc = Stopwatch.GetTimestamp();
+        long lastChangeQpc = startQpc;
+        int lastObservedLen = initialEditLen;
+
+        while (true)
+        {
+            int curLen = TryGetEditTextLength(editHwnd);
+            if (curLen < 0)
+            {
+                break;
+            }
+
+            if (initialEditLen >= 0 && curLen >= initialEditLen + expectedCharCount)
+            {
+                _ = NativeMethods.SendMessageTimeout(
+                    editHwnd,
+                    NativeMethods.WM_NULL,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    NativeMethods.SMTO_ABORTIFHUNG,
+                    25,
+                    out _);
+                return;
+            }
+
+            long nowQpc = Stopwatch.GetTimestamp();
+            if (curLen != lastObservedLen)
+            {
+                lastObservedLen = curLen;
+                lastChangeQpc = nowQpc;
+            }
+
+            double elapsedMs = (nowQpc - startQpc) / ticksPerMs;
+            double quietMs = (nowQpc - lastChangeQpc) / ticksPerMs;
+            if (elapsedMs >= maxDrainMs || (elapsedMs >= quietWindowMs && quietMs >= quietWindowMs))
+            {
+                break;
+            }
+
+            PrecisionTimer.WaitMs(Math.Min(15.0, Math.Max(1.0, maxDrainMs - elapsedMs)));
+        }
+
+        _ = NativeMethods.SendMessageTimeout(
+            editHwnd,
+            NativeMethods.WM_NULL,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            NativeMethods.SMTO_ABORTIFHUNG,
+            25,
+            out _);
     }
 
     public static void SendTextBackground(IntPtr hwnd, string text, HumanizeProfile humanize = HumanizeProfile.None)
@@ -2183,12 +2766,20 @@ public static class InputInjector
             throw new InvalidOperationException("Target input window handle is invalid.");
         }
 
-        NativeMethods.SpoofWindowActivation(hwnd, targetHwnd);
-        PrecisionTimer.WaitMs(2.0);
-
         var targetClsSb = new System.Text.StringBuilder(128);
         NativeMethods.GetClassName(targetHwnd, targetClsSb, targetClsSb.Capacity);
-        bool isRichEditTarget = targetClsSb.ToString().Contains("RichEdit", StringComparison.OrdinalIgnoreCase);
+        string targetClass = targetClsSb.ToString();
+        bool isEditTarget = NativeMethods.IsEditControlClassName(targetClass);
+        bool isRichEditTarget = targetClass.Contains("RichEdit", StringComparison.OrdinalIgnoreCase);
+
+        // Skip root-window activation spoofing for child native Edit/RichEdit controls (e.g. Win11 Notepad RichEditD2DPT)
+        // because posting WM_NCACTIVATE/WM_ACTIVATE/WM_SETFOCUS to a WinUI 3 XAML Island root causes it to call
+        // SetForegroundWindow during app_post. Preserve root spoofing for game canvases (targetHwnd == hwnd).
+        if (targetHwnd == hwnd || !isEditTarget)
+        {
+            NativeMethods.SpoofWindowActivation(hwnd, targetHwnd);
+            PrecisionTimer.WaitMs(2.0);
+        }
 
         string normalizedLf = text
             .Replace("\r\n", "\n", StringComparison.Ordinal)
@@ -3163,5 +3754,655 @@ public static class InputInjector
         {
             throw new InvalidOperationException($"Element [{elementIndex}] does not support text selection.");
         }
+    }
+
+    // --- Zero-Allocation TKIN v1 Binary Input Execution (v2.3.0) ---
+
+    private static unsafe uint DispatchSendInputPtrZeroAlloc(NativeMethods.INPUT* pInputs, int count)
+    {
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        var overrideFn = Volatile.Read(ref ActiveInputTracker.SendInputPtrOverride);
+        if (overrideFn != null)
+        {
+            return overrideFn((uint)count, pInputs, sizeof(NativeMethods.INPUT));
+        }
+
+        return NativeMethods.SendInputPtr((uint)count, pInputs, sizeof(NativeMethods.INPUT));
+    }
+
+    private static NativeMethods.INPUT BuildTkinKeyInput(int vk, bool keyUp, bool useScanCode)
+    {
+        uint flags = keyUp ? NativeMethods.KEYEVENTF_KEYUP : 0u;
+        if (IsExtendedKey(vk))
+        {
+            flags |= NativeMethods.KEYEVENTF_EXTENDEDKEY;
+        }
+
+        if (useScanCode)
+        {
+            uint scan = GetScanCode(vk);
+            if (scan != 0)
+            {
+                return CreateKeyboardInput(0, (ushort)scan, flags | NativeMethods.KEYEVENTF_SCANCODE);
+            }
+        }
+
+        return CreateKeyboardInput((ushort)vk, 0, flags);
+    }
+
+    private static bool CheckTkinFocusInterlockZeroAlloc(IntPtr targetHwnd, int effectivePid, bool allowSamePid)
+    {
+        if (targetHwnd != IntPtr.Zero)
+        {
+            var snap = FocusInterlock.CaptureWin32Snapshot(targetHwnd, includeForeground: true);
+            if (!snap.TargetIsWindow || snap.TargetOwnerPid == 0)
+            {
+                return false;
+            }
+            if (effectivePid > 0 && snap.TargetOwnerPid != (uint)effectivePid)
+            {
+                return false;
+            }
+            if (snap.TargetIsIconic)
+            {
+                return false;
+            }
+
+            IntPtr fg = snap.ForegroundHwnd;
+            return fg != IntPtr.Zero &&
+                   !snap.ForegroundIsIconic &&
+                   (fg == targetHwnd || (allowSamePid && effectivePid > 0 && snap.ForegroundOwnerPid == (uint)effectivePid));
+        }
+
+        if (effectivePid > 0)
+        {
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            if (fg == IntPtr.Zero || NativeMethods.IsIconic(fg))
+            {
+                return false;
+            }
+
+            uint fgTid = NativeMethods.GetWindowThreadProcessId(fg, out uint fgPid);
+            return fgTid != 0 && fgPid == (uint)effectivePid;
+        }
+
+        return true;
+    }
+
+    private static bool IsTkinPanicChordBlockedZeroAlloc(in TkinPacket packet)
+    {
+        Span<int> candidateVks = stackalloc int[TkinProtocol.MaxVkCount];
+        int candidateCount = packet.CopyVks(candidateVks);
+        if (candidateCount <= 0)
+        {
+            return false;
+        }
+
+        bool candCtrl = false;
+        bool candF12 = false;
+        for (int i = 0; i < candidateCount; i++)
+        {
+            int vk = candidateVks[i];
+            if (PanicBrake.IsCtrlVk(vk))
+            {
+                candCtrl = true;
+            }
+            else if (vk == PanicBrake.VK_F12)
+            {
+                candF12 = true;
+            }
+        }
+
+        if (candCtrl && candF12)
+        {
+            return true;
+        }
+
+        if (!candCtrl && !candF12)
+        {
+            return false;
+        }
+
+        Span<int> heldVks = stackalloc int[32];
+        int heldCount = ActiveInputTracker.SnapshotHeldVksAllOwners(heldVks);
+        bool heldCtrl = false;
+        bool heldF12 = false;
+        for (int i = 0; i < heldCount; i++)
+        {
+            int vk = heldVks[i];
+            if (PanicBrake.IsCtrlVk(vk))
+            {
+                heldCtrl = true;
+            }
+            else if (vk == PanicBrake.VK_F12)
+            {
+                heldF12 = true;
+            }
+        }
+
+        return (candCtrl || heldCtrl) && (candF12 || heldF12);
+    }
+
+    private static bool TryResolveTkinAbsolutePointZeroAlloc(
+        in TkinPacket packet,
+        IntPtr targetHwnd,
+        int effectivePid,
+        long targetCreationFileTime,
+        out int screenX,
+        out int screenY)
+    {
+        screenX = 0;
+        screenY = 0;
+
+        TkinCoordSpace coordSpace = packet.CoordSpace;
+        if (!TkinProtocol.TryGetCoordSpaceName((byte)coordSpace, out string spaceName))
+        {
+            return false;
+        }
+
+        double rx = coordSpace == TkinCoordSpace.Normalized ? packet.X / 1_000_000.0 : packet.X;
+        double ry = coordSpace == TkinCoordSpace.Normalized ? packet.Y / 1_000_000.0 : packet.Y;
+
+        TryLookupCoordinateBasis(targetHwnd, effectivePid, targetCreationFileTime, out var basis);
+
+        if (!TryGetLiveContainerGeometry(
+                spaceName,
+                targetHwnd,
+                windowBounds: null,
+                snapshotClientOnly: false,
+                basis,
+                useFallbackBoundsOnly: false,
+                out int originX,
+                out int originY,
+                out int liveW,
+                out int liveH))
+        {
+            return false;
+        }
+
+        if (!CoordinateTransform.TryResolvePointToScreen(
+                rx,
+                ry,
+                spaceName,
+                originX,
+                originY,
+                liveW,
+                liveH,
+                basis,
+                out var resolved,
+                out _))
+        {
+            return false;
+        }
+
+        screenX = resolved.ScreenX;
+        screenY = resolved.ScreenY;
+        return true;
+    }
+
+    private static unsafe void AppendTkinButtonTransitions(
+        NativeMethods.INPUT* buffer,
+        ref int count,
+        int capacity,
+        byte buttonsMask,
+        bool isDown,
+        bool hasAbsPos,
+        int normX,
+        int normY,
+        uint absButtonFlags)
+    {
+        if (buttonsMask == 0)
+        {
+            return;
+        }
+
+        int dx = hasAbsPos ? normX : 0;
+        int dy = hasAbsPos ? normY : 0;
+        uint baseAbs = hasAbsPos ? absButtonFlags : 0u;
+
+        if ((buttonsMask & TkinProtocol.ButtonLmb) != 0 && count < capacity)
+        {
+            buffer[count++] = new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = dx,
+                        dy = dy,
+                        mouseData = 0,
+                        dwFlags = (isDown ? NativeMethods.MOUSEEVENTF_LEFTDOWN : NativeMethods.MOUSEEVENTF_LEFTUP) | baseAbs
+                    }
+                }
+            };
+        }
+
+        if ((buttonsMask & TkinProtocol.ButtonRmb) != 0 && count < capacity)
+        {
+            buffer[count++] = new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = dx,
+                        dy = dy,
+                        mouseData = 0,
+                        dwFlags = (isDown ? NativeMethods.MOUSEEVENTF_RIGHTDOWN : NativeMethods.MOUSEEVENTF_RIGHTUP) | baseAbs
+                    }
+                }
+            };
+        }
+
+        if ((buttonsMask & TkinProtocol.ButtonMmb) != 0 && count < capacity)
+        {
+            buffer[count++] = new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = dx,
+                        dy = dy,
+                        mouseData = 0,
+                        dwFlags = (isDown ? NativeMethods.MOUSEEVENTF_MIDDLEDOWN : NativeMethods.MOUSEEVENTF_MIDDLEUP) | baseAbs
+                    }
+                }
+            };
+        }
+
+        if ((buttonsMask & TkinProtocol.ButtonX1) != 0 && count < capacity)
+        {
+            buffer[count++] = new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = dx,
+                        dy = dy,
+                        mouseData = NativeMethods.XBUTTON1,
+                        dwFlags = (isDown ? NativeMethods.MOUSEEVENTF_XDOWN : NativeMethods.MOUSEEVENTF_XUP) | baseAbs
+                    }
+                }
+            };
+        }
+
+        if ((buttonsMask & TkinProtocol.ButtonX2) != 0 && count < capacity)
+        {
+            buffer[count++] = new NativeMethods.INPUT
+            {
+                type = NativeMethods.INPUT_MOUSE,
+                u = new NativeMethods.InputUnion
+                {
+                    mi = new NativeMethods.MOUSEINPUT
+                    {
+                        dx = dx,
+                        dy = dy,
+                        mouseData = NativeMethods.XBUTTON2,
+                        dwFlags = (isDown ? NativeMethods.MOUSEEVENTF_XDOWN : NativeMethods.MOUSEEVENTF_XUP) | baseAbs
+                    }
+                }
+            };
+        }
+    }
+
+    /// <summary>
+    /// Executes a validated 32-byte TKIN v1 binary input packet with strictly zero heap allocation (0 B/frame steady-state)
+    /// via <c>stackalloc NativeMethods.INPUT[20]</c> and <see cref="NativeMethods.SendInputPtr"/>.
+    /// Caller must hold <see cref="ActionLock"/>. Never humanizes TKIN packets.
+    /// </summary>
+    public static unsafe TkinErrorCode ExecuteTkinZeroAllocLocked(
+        in TkinPacket packet,
+        IntPtr targetHwnd,
+        int targetPid = 0,
+        long targetCreationFileTime = 0,
+        bool allowSamePid = true,
+        int? maxHoldMs = null)
+    {
+        TkinOp op = packet.Op;
+        if (op == TkinOp.Ping)
+        {
+            return TkinErrorCode.None;
+        }
+
+        if (!TkinProtocol.IsValidOp((byte)op))
+        {
+            return TkinErrorCode.InvalidOp;
+        }
+
+        if (op == TkinOp.ReleaseAll)
+        {
+            _ = ActiveInputTracker.ReleaseAll();
+            return TkinErrorCode.None;
+        }
+
+        try
+        {
+            PanicBrake.EnsureArmedOnActionEntry("tkin");
+        }
+        catch (EmergencyStoppedException)
+        {
+            return TkinErrorCode.PanicChordBlocked;
+        }
+
+        int effectivePid = targetPid > 0 ? targetPid : unchecked((int)packet.TargetPid);
+
+        if (packet.FocusInterlock && !CheckTkinFocusInterlockZeroAlloc(targetHwnd, effectivePid, allowSamePid))
+        {
+            return TkinErrorCode.FocusInterlockBlocked;
+        }
+
+        bool appliesKeys = op is TkinOp.KeySetState or TkinOp.KeyTap ||
+                           (op == TkinOp.CombinedTick && packet.ApplyKeys);
+        if (appliesKeys)
+        {
+            if (packet.VkCount > TkinProtocol.MaxVkCount)
+            {
+                return TkinErrorCode.MalformedPacket;
+            }
+
+            for (int i = 0; i < packet.VkCount; i++)
+            {
+                if (!TkinProtocol.IsValidVk(packet.GetVk(i)))
+                {
+                    return TkinErrorCode.InvalidVk;
+                }
+            }
+
+            if (IsTkinPanicChordBlockedZeroAlloc(in packet))
+            {
+                return TkinErrorCode.PanicChordBlocked;
+            }
+        }
+
+        bool needsAbsPoint = op == TkinOp.MouseMoveAbs || (op == TkinOp.CombinedTick && packet.IsAbsolute);
+        int resolvedScreenX = 0;
+        int resolvedScreenY = 0;
+        int normX = 0;
+        int normY = 0;
+        uint absMoveFlags = 0;
+        uint absButtonFlags = 0;
+
+        if (needsAbsPoint)
+        {
+            if (!TryResolveTkinAbsolutePointZeroAlloc(
+                    in packet,
+                    targetHwnd,
+                    effectivePid,
+                    targetCreationFileTime,
+                    out resolvedScreenX,
+                    out resolvedScreenY))
+            {
+                return TkinErrorCode.CoordinateError;
+            }
+
+            (normX, normY, absMoveFlags) = NormalizeScreenPointForSendInput(resolvedScreenX, resolvedScreenY);
+            absButtonFlags = absMoveFlags & ~NativeMethods.MOUSEEVENTF_MOVE;
+        }
+
+        if (ActiveInputTracker.HasArmedHandoff)
+        {
+            _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+        }
+
+        const int Capacity = 20;
+        NativeMethods.INPUT* inputs = stackalloc NativeMethods.INPUT[Capacity];
+        int count = 0;
+
+        lock (ActiveInputTracker.ReleaseDispatchGate)
+        {
+            switch (op)
+            {
+                case TkinOp.MouseMoveRel:
+                {
+                    inputs[count++] = new NativeMethods.INPUT
+                    {
+                        type = NativeMethods.INPUT_MOUSE,
+                        u = new NativeMethods.InputUnion
+                        {
+                            mi = new NativeMethods.MOUSEINPUT
+                            {
+                                dx = packet.X,
+                                dy = packet.Y,
+                                mouseData = 0,
+                                dwFlags = NativeMethods.MOUSEEVENTF_MOVE
+                            }
+                        }
+                    };
+                    break;
+                }
+
+                case TkinOp.MouseMoveAbs:
+                {
+                    inputs[count++] = new NativeMethods.INPUT
+                    {
+                        type = NativeMethods.INPUT_MOUSE,
+                        u = new NativeMethods.InputUnion
+                        {
+                            mi = new NativeMethods.MOUSEINPUT
+                            {
+                                dx = normX,
+                                dy = normY,
+                                mouseData = 0,
+                                dwFlags = absMoveFlags
+                            }
+                        }
+                    };
+                    break;
+                }
+
+                case TkinOp.MouseButton:
+                {
+                    _ = ActiveInputTracker.SyncBinaryHardwareMouseButtons(
+                        packet.ButtonMask,
+                        resolvedScreenX,
+                        resolvedScreenY,
+                        out byte toPress,
+                        out byte toRelease,
+                        maxHoldMs);
+
+                    AppendTkinButtonTransitions(inputs, ref count, Capacity, toRelease, isDown: false, hasAbsPos: false, 0, 0, 0u);
+                    AppendTkinButtonTransitions(inputs, ref count, Capacity, toPress, isDown: true, hasAbsPos: false, 0, 0, 0u);
+                    break;
+                }
+
+                case TkinOp.MouseWheel:
+                {
+                    if (packet.WheelDelta != 0)
+                    {
+                        uint wheelFlag = packet.WheelHoriz ? NativeMethods.MOUSEEVENTF_HWHEEL : NativeMethods.MOUSEEVENTF_WHEEL;
+                        inputs[count++] = new NativeMethods.INPUT
+                        {
+                            type = NativeMethods.INPUT_MOUSE,
+                            u = new NativeMethods.InputUnion
+                            {
+                                mi = new NativeMethods.MOUSEINPUT
+                                {
+                                    dx = 0,
+                                    dy = 0,
+                                    mouseData = unchecked((uint)(int)packet.WheelDelta),
+                                    dwFlags = wheelFlag
+                                }
+                            }
+                        };
+                    }
+                    break;
+                }
+
+                case TkinOp.KeySetState:
+                {
+                    Span<byte> desiredBytes = stackalloc byte[TkinProtocol.MaxVkCount];
+                    int desiredLen = packet.CopyVks(desiredBytes);
+                    Span<int> vksToPress = stackalloc int[TkinProtocol.MaxVkCount];
+                    Span<int> vksToRelease = stackalloc int[14];
+                    ActiveInputTracker.SyncBinaryHardwareKeys(
+                        desiredBytes[..desiredLen],
+                        vksToPress,
+                        out int pressCount,
+                        vksToRelease,
+                        out int releaseCount,
+                        maxHoldMs);
+
+                    bool useScan = packet.UseScanCode;
+                    for (int i = 0; i < releaseCount && count < Capacity; i++)
+                    {
+                        inputs[count++] = BuildTkinKeyInput(vksToRelease[i], keyUp: true, useScan);
+                    }
+                    for (int i = 0; i < pressCount && count < Capacity; i++)
+                    {
+                        inputs[count++] = BuildTkinKeyInput(vksToPress[i], keyUp: false, useScan);
+                    }
+                    break;
+                }
+
+                case TkinOp.KeyTap:
+                {
+                    bool useScan = packet.UseScanCode;
+                    int vkCount = packet.VkCount;
+                    for (int i = 0; i < vkCount && count < Capacity; i++)
+                    {
+                        inputs[count++] = BuildTkinKeyInput(packet.GetVk(i), keyUp: false, useScan);
+                    }
+                    for (int i = vkCount - 1; i >= 0 && count < Capacity; i--)
+                    {
+                        inputs[count++] = BuildTkinKeyInput(packet.GetVk(i), keyUp: true, useScan);
+                    }
+                    break;
+                }
+
+                case TkinOp.CombinedTick:
+                {
+                    // 1. Pointer (absolute OR relative when X != 0 || Y != 0)
+                    if (needsAbsPoint)
+                    {
+                        inputs[count++] = new NativeMethods.INPUT
+                        {
+                            type = NativeMethods.INPUT_MOUSE,
+                            u = new NativeMethods.InputUnion
+                            {
+                                mi = new NativeMethods.MOUSEINPUT
+                                {
+                                    dx = normX,
+                                    dy = normY,
+                                    mouseData = 0,
+                                    dwFlags = absMoveFlags
+                                }
+                            }
+                        };
+                    }
+                    else if (packet.X != 0 || packet.Y != 0)
+                    {
+                        inputs[count++] = new NativeMethods.INPUT
+                        {
+                            type = NativeMethods.INPUT_MOUSE,
+                            u = new NativeMethods.InputUnion
+                            {
+                                mi = new NativeMethods.MOUSEINPUT
+                                {
+                                    dx = packet.X,
+                                    dy = packet.Y,
+                                    mouseData = 0,
+                                    dwFlags = NativeMethods.MOUSEEVENTF_MOVE
+                                }
+                            }
+                        };
+                    }
+
+                    // 2. Buttons (Set-Diff under InputHoldOwner.Binary)
+                    if (packet.ApplyButtons)
+                    {
+                        _ = ActiveInputTracker.SyncBinaryHardwareMouseButtons(
+                            packet.ButtonMask,
+                            resolvedScreenX,
+                            resolvedScreenY,
+                            out byte toPress,
+                            out byte toRelease,
+                            maxHoldMs);
+
+                        AppendTkinButtonTransitions(inputs, ref count, Capacity, toRelease, isDown: false, needsAbsPoint, normX, normY, absButtonFlags);
+                        AppendTkinButtonTransitions(inputs, ref count, Capacity, toPress, isDown: true, needsAbsPoint, normX, normY, absButtonFlags);
+                    }
+
+                    // 3. Wheel
+                    if (packet.WheelDelta != 0 && count < Capacity)
+                    {
+                        uint wheelFlag = packet.WheelHoriz ? NativeMethods.MOUSEEVENTF_HWHEEL : NativeMethods.MOUSEEVENTF_WHEEL;
+                        inputs[count++] = new NativeMethods.INPUT
+                        {
+                            type = NativeMethods.INPUT_MOUSE,
+                            u = new NativeMethods.InputUnion
+                            {
+                                mi = new NativeMethods.MOUSEINPUT
+                                {
+                                    dx = needsAbsPoint ? normX : 0,
+                                    dy = needsAbsPoint ? normY : 0,
+                                    mouseData = unchecked((uint)(int)packet.WheelDelta),
+                                    dwFlags = wheelFlag | (needsAbsPoint ? absButtonFlags : 0u)
+                                }
+                            }
+                        };
+                    }
+
+                    // 4. Keys (tap or Set-Diff under InputHoldOwner.Binary)
+                    if (packet.ApplyKeys)
+                    {
+                        bool useScan = packet.UseScanCode;
+                        if (packet.KeysAreTap)
+                        {
+                            int vkCount = packet.VkCount;
+                            for (int i = 0; i < vkCount && count < Capacity; i++)
+                            {
+                                inputs[count++] = BuildTkinKeyInput(packet.GetVk(i), keyUp: false, useScan);
+                            }
+                            for (int i = vkCount - 1; i >= 0 && count < Capacity; i--)
+                            {
+                                inputs[count++] = BuildTkinKeyInput(packet.GetVk(i), keyUp: true, useScan);
+                            }
+                        }
+                        else
+                        {
+                            Span<byte> desiredBytes = stackalloc byte[TkinProtocol.MaxVkCount];
+                            int desiredLen = packet.CopyVks(desiredBytes);
+                            Span<int> vksToPress = stackalloc int[TkinProtocol.MaxVkCount];
+                            Span<int> vksToRelease = stackalloc int[14];
+                            ActiveInputTracker.SyncBinaryHardwareKeys(
+                                desiredBytes[..desiredLen],
+                                vksToPress,
+                                out int pressCount,
+                                vksToRelease,
+                                out int releaseCount,
+                                maxHoldMs);
+
+                            for (int i = 0; i < releaseCount && count < Capacity; i++)
+                            {
+                                inputs[count++] = BuildTkinKeyInput(vksToRelease[i], keyUp: true, useScan);
+                            }
+                            for (int i = 0; i < pressCount && count < Capacity; i++)
+                            {
+                                inputs[count++] = BuildTkinKeyInput(vksToPress[i], keyUp: false, useScan);
+                            }
+                        }
+                    }
+
+                    break;
+                }
+            }
+
+            if (count > 0)
+            {
+                _ = DispatchSendInputPtrZeroAlloc(inputs, count);
+            }
+        }
+
+        return TkinErrorCode.None;
     }
 }

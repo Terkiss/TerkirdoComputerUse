@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Serialization;
 
 namespace TerkirdoComputer.Core;
@@ -60,6 +61,67 @@ public sealed class Frame
     public string RenderedLocalFrame() =>
         $"{{x: {Math.Round(X)}, y: {Math.Round(Y)}, width: {Math.Round(Width)}, height: {Math.Round(Height)}}}";
 }
+
+public sealed class CursorState
+{
+    [JsonPropertyName("screenX")]
+    public int ScreenX { get; set; }
+
+    [JsonPropertyName("screenY")]
+    public int ScreenY { get; set; }
+
+    [JsonPropertyName("visible")]
+    public bool Visible { get; set; }
+
+    [JsonPropertyName("suppressed")]
+    public bool Suppressed { get; set; }
+
+    [JsonPropertyName("shape")]
+    public string Shape { get; set; } = "unknown";
+
+    [JsonPropertyName("hotspotX")]
+    public int HotspotX { get; set; }
+
+    [JsonPropertyName("hotspotY")]
+    public int HotspotY { get; set; }
+
+    [JsonPropertyName("isClipped")]
+    public bool IsClipped { get; set; }
+
+    [JsonPropertyName("clipBounds")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Frame? ClipBounds { get; set; }
+
+    [JsonPropertyName("insideTarget")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? InsideTarget { get; set; }
+
+    [JsonPropertyName("x")]
+    public double X { get; set; }
+
+    [JsonPropertyName("y")]
+    public double Y { get; set; }
+
+    [JsonPropertyName("coordinateSpace")]
+    public string CoordinateSpace { get; set; } = "screen";
+
+    [JsonPropertyName("mode")]
+    public string Mode { get; set; } = "ui";
+
+    [JsonPropertyName("drawn")]
+    public bool Drawn { get; set; }
+}
+
+public readonly record struct CaptureCoordinateBasis(
+    string BaseSpace,
+    int RegionOffsetX,
+    int RegionOffsetY,
+    int CaptureWidth,
+    int CaptureHeight,
+    int ImageWidth,
+    int ImageHeight,
+    int BasisContainerWidth,
+    int BasisContainerHeight);
 
 public sealed class PointOffset
 {
@@ -204,6 +266,46 @@ public sealed class AppSnapshot
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? FreshFrameAcquired { get; set; }
 
+    [JsonPropertyName("captureWidth")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CaptureWidth { get; set; }
+
+    [JsonPropertyName("captureHeight")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CaptureHeight { get; set; }
+
+    [JsonPropertyName("imageWidth")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ImageWidth { get; set; }
+
+    [JsonPropertyName("imageHeight")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ImageHeight { get; set; }
+
+    [JsonPropertyName("scaleX")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ScaleX { get; set; }
+
+    [JsonPropertyName("scaleY")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ScaleY { get; set; }
+
+    [JsonPropertyName("captureBackend")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CaptureBackend { get; set; }
+
+    [JsonPropertyName("captureBackendFallbackReason")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CaptureBackendFallbackReason { get; set; }
+
+    [JsonPropertyName("cursor")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CursorState? Cursor { get; set; }
+
+    [JsonPropertyName("cursorDrawn")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? CursorDrawn { get; set; }
+
     public string RenderedText()
     {
         var appRef = string.IsNullOrEmpty(App.BundleIdentifier) ? App.Name : App.BundleIdentifier;
@@ -231,6 +333,41 @@ public sealed class AppSnapshot
         if (FreshFrameAcquired.HasValue)
         {
             lines.Add($"fresh_frame_acquired: {(FreshFrameAcquired.Value ? "true" : "false")}");
+        }
+
+        if (ImageWidth is > 0 && ImageHeight is > 0 && CaptureWidth is > 0 && CaptureHeight is > 0)
+        {
+            double sx = ScaleX ?? (ImageWidth.Value / (double)CaptureWidth.Value);
+            double sy = ScaleY ?? (ImageHeight.Value / (double)CaptureHeight.Value);
+            string space = !string.IsNullOrWhiteSpace(Cursor?.CoordinateSpace)
+                ? Cursor.CoordinateSpace
+                : "image";
+            lines.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Image: {ImageWidth.Value}x{ImageHeight.Value}px (scale {sx:0.###}x{sy:0.###} of capture {CaptureWidth.Value}x{CaptureHeight.Value}); send coordinates in coordinate_space={space}."));
+        }
+
+        if (Cursor is not null)
+        {
+            if (string.Equals(Cursor.Mode, "ui", StringComparison.OrdinalIgnoreCase))
+            {
+                lines.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Cursor: ({Cursor.X:0.##},{Cursor.Y:0.##}) {Cursor.CoordinateSpace}; mode=ui — pointer free, click x,y valid."));
+            }
+            else if (string.Equals(Cursor.Mode, "locked3d", StringComparison.OrdinalIgnoreCase))
+            {
+                lines.Add("Cursor: mode=locked3d — mouse-look captured, absolute x,y NOT valid; use move_mouse delta_x/delta_y or timeslices.");
+            }
+            else
+            {
+                lines.Add("Cursor: hidden.");
+            }
+        }
+
+        if (Cursor is not null || (ImageWidth is > 0 && ImageHeight is > 0))
+        {
+            lines.Add($"Cursor drawn on image: {(CursorDrawn == true ? "yes" : "no")}.");
         }
 
         if (AccessibilityOmitted)
@@ -584,6 +721,46 @@ public sealed class ScreenSnapshot
     [JsonPropertyName("fresh_frame_acquired")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? FreshFrameAcquired { get; set; }
+
+    [JsonPropertyName("capture_width")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CaptureWidth { get; set; }
+
+    [JsonPropertyName("capture_height")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? CaptureHeight { get; set; }
+
+    [JsonPropertyName("image_width")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ImageWidth { get; set; }
+
+    [JsonPropertyName("image_height")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ImageHeight { get; set; }
+
+    [JsonPropertyName("scale_x")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ScaleX { get; set; }
+
+    [JsonPropertyName("scale_y")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ScaleY { get; set; }
+
+    [JsonPropertyName("capture_backend")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CaptureBackend { get; set; }
+
+    [JsonPropertyName("capture_backend_fallback_reason")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CaptureBackendFallbackReason { get; set; }
+
+    [JsonPropertyName("cursor")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CursorState? Cursor { get; set; }
+
+    [JsonPropertyName("cursor_drawn")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? CursorDrawn { get; set; }
 }
 
 public sealed class ReleaseInputsResult
@@ -821,6 +998,10 @@ public sealed class VisionProbeResult
     [JsonPropertyName("fresh_frame_acquired")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? FreshFrameAcquired { get; set; }
+
+    [JsonPropertyName("cursor")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CursorState? Cursor { get; set; }
 }
 
 public sealed class VisionWaitResult

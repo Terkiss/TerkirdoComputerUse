@@ -325,21 +325,43 @@ public static class SharedFrameStreamService
     }
 
     public static SharedFrameStatusResult StopSync() =>
-        StopAsync().GetAwaiter().GetResult();
+        StopSync(timeoutMs: 3000);
+
+    public static SharedFrameStatusResult StopSync(int timeoutMs)
+    {
+        int boundedMs = Math.Clamp(timeoutMs, 50, 30_000);
+        try
+        {
+            using var cts = new CancellationTokenSource(boundedMs);
+            // Offload to ThreadPool so ApplicationStopping / SynchronizationContext callers never deadlock.
+            return Task.Run(() => StopAsync(cts.Token)).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            var active = Interlocked.Exchange(ref _activeSession, null);
+            active?.ForceCancelForShutdown();
+            return new SharedFrameStatusResult { Ok = true, Active = false };
+        }
+        catch
+        {
+            var active = Interlocked.Exchange(ref _activeSession, null);
+            active?.ForceCancelForShutdown();
+            return new SharedFrameStatusResult { Ok = true, Active = false };
+        }
+    }
 
     public static async Task<SharedFrameStatusResult> StopAsync(CancellationToken cancellationToken = default)
     {
         await LifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_activeSession == null)
+            var stopped = Interlocked.Exchange(ref _activeSession, null);
+            if (stopped == null)
             {
                 return new SharedFrameStatusResult { Ok = true, Active = false };
             }
 
-            var stopped = _activeSession;
-            _activeSession = null;
-            await stopped.StopAndDisposeAsync().ConfigureAwait(false);
+            await stopped.StopAndDisposeAsync(cancellationToken).ConfigureAwait(false);
             return new SharedFrameStatusResult { Ok = true, Active = false };
         }
         finally
@@ -801,7 +823,14 @@ public static class SharedFrameStreamService
             };
         }
 
-        public async Task StopAndDisposeAsync()
+        public void ForceCancelForShutdown()
+        {
+            Interlocked.Exchange(ref _stopped, 1);
+            try { _cts.Cancel(); } catch { }
+            _firstFrameTcs.TrySetResult(false);
+        }
+
+        public async Task StopAndDisposeAsync(CancellationToken cancellationToken = default)
         {
             if (Interlocked.Exchange(ref _stopped, 1) != 0)
             {
@@ -810,17 +839,41 @@ public static class SharedFrameStreamService
 
             try { _cts.Cancel(); } catch { }
 
+            bool publisherExited = true;
             if (_publisherTask != null)
             {
-                try { await _publisherTask.ConfigureAwait(false); } catch { }
+                try
+                {
+                    if (cancellationToken.CanBeCanceled)
+                    {
+                        var completed = await Task.WhenAny(_publisherTask, Task.Delay(Timeout.Infinite, cancellationToken)).ConfigureAwait(false);
+                        publisherExited = ReferenceEquals(completed, _publisherTask);
+                        if (publisherExited)
+                        {
+                            await _publisherTask.ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        await _publisherTask.ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    publisherExited = _publisherTask.IsCompleted;
+                }
             }
 
-            // Publisher loop has permanently exited — safe to mark FlagClosed and release view pointer!
-            MarkClosedAndReleasePointerUnsafe();
+            if (publisherExited)
+            {
+                // Publisher loop has permanently exited — safe to mark FlagClosed and release view pointer!
+                MarkClosedAndReleasePointerUnsafe();
 
-            try { _accessor.Dispose(); } catch { }
-            try { _mmf.Dispose(); } catch { }
-            try { _cts.Dispose(); } catch { }
+                try { _accessor.Dispose(); } catch { }
+                try { _mmf.Dispose(); } catch { }
+                try { _cts.Dispose(); } catch { }
+            }
+
             _firstFrameTcs.TrySetResult(false);
         }
 

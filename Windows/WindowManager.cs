@@ -9,8 +9,80 @@ public static class WindowManager
 {
     private static readonly ConcurrentDictionary<int, (IntPtr Hwnd, long TimestampTicks)> TargetHwndCache = new();
     private static readonly ConcurrentDictionary<int, IntPtr> LastPrimaryHwndCache = new();
+    private static readonly AsyncLocal<PinnedTargetNode?> PinnedTargetStack = new();
     private static readonly long TargetHwndCacheTtlTicks = (long)(0.150 * Stopwatch.Frequency);
     private static readonly long RecentFocusTransitionTtlTicks = (long)(0.500 * Stopwatch.Frequency);
+
+    private sealed record PinnedTargetNode(int Pid, IntPtr Hwnd, PinnedTargetNode? Previous);
+
+    private sealed class PinnedTargetScope(PinnedTargetNode? previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                PinnedTargetStack.Value = previous;
+            }
+        }
+    }
+
+    internal static IDisposable PinTargetHwndScope(int pid, IntPtr hwnd)
+    {
+        var previous = PinnedTargetStack.Value;
+        PinnedTargetStack.Value = new PinnedTargetNode(pid, hwnd, previous);
+        return new PinnedTargetScope(previous);
+    }
+
+    public static bool TryGetExtendedFrameBounds(IntPtr hwnd, out NativeMethods.RECT rect)
+    {
+        rect = default;
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (NativeMethods.DwmGetWindowAttribute(
+                    hwnd,
+                    NativeMethods.DWMWA_EXTENDED_FRAME_BOUNDS,
+                    out NativeMethods.RECT extRect,
+                    Marshal.SizeOf<NativeMethods.RECT>()) == 0 &&
+                extRect.Right > extRect.Left &&
+                extRect.Bottom > extRect.Top)
+            {
+                rect = extRect;
+                return true;
+            }
+        }
+        catch
+        {
+            // Fallback to GetWindowRect when DWM is unavailable
+        }
+
+        if (NativeMethods.GetWindowRect(hwnd, out var winRect) &&
+            winRect.Right > winRect.Left &&
+            winRect.Bottom > winRect.Top)
+        {
+            rect = winRect;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool IsWindowCloaked(IntPtr hwnd) =>
+        NativeMethods.IsCloaked(hwnd);
+
+    public static bool IsRectUnoccludedInZOrder(IntPtr targetHwnd, NativeMethods.RECT targetRect) =>
+        ScreenCapture.IsRectUnoccludedInZOrder(
+            targetHwnd,
+            targetRect.Left,
+            targetRect.Top,
+            targetRect.Right,
+            targetRect.Bottom);
 
     internal interface IFreshFrameSource
     {
@@ -964,6 +1036,20 @@ public static class WindowManager
 
     private static IntPtr GetTargetHwndCore(int targetPid, Process? proc)
     {
+        for (var pinned = PinnedTargetStack.Value; pinned != null; pinned = pinned.Previous)
+        {
+            if (pinned.Pid == targetPid &&
+                pinned.Hwnd != IntPtr.Zero &&
+                NativeMethods.IsWindow(pinned.Hwnd))
+            {
+                NativeMethods.GetWindowThreadProcessId(pinned.Hwnd, out uint pinnedOwnerPid);
+                if (pinnedOwnerPid == (uint)targetPid)
+                {
+                    return pinned.Hwnd;
+                }
+            }
+        }
+
         long nowTicks = Stopwatch.GetTimestamp();
 
         if (TargetHwndCache.TryGetValue(targetPid, out var cached) &&

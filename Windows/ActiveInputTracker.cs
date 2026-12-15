@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using TerkirdoComputer.Core;
 
@@ -7,15 +8,16 @@ namespace TerkirdoComputer.Windows;
 public enum InputHoldOwner
 {
     Manual = 0,
-    Timeslice = 1
+    Timeslice = 1,
+    Binary = 2
 }
 
 /// <summary>
 /// Thread-safe registry tracking stateful keyboard holds (key_state="down"), mouse button holds (button_state="down"),
-/// and declarative timeslice holds/taps across both hardware SendInput and background PostMessage modes.
+/// declarative timeslice holds/taps, and zero-alloc binary input holds across hardware SendInput and background PostMessage modes.
 ///
 /// Strict Lock Hierarchy Invariant:
-///   (Caller ActionLock, NEVER referenced here) -> ReleaseDispatchGate (Monitor) -> SyncRoot (pure leaf in-memory lock).
+///   (Caller serialization lock, NEVER referenced here) -> ReleaseDispatchGate (Monitor) -> SyncRoot (pure leaf in-memory lock).
 /// Zero Win32 syscalls and zero waits are ever executed inside SyncRoot. All background UP dispatches (HandoffTimer,
 /// WatchdogTimer) and foreground ReleaseAll/CancelAndDrainPendingHandoff hold ReleaseDispatchGate across SendInput/PostMessage
 /// so delayed UP events can never race past subsequent DOWN events.
@@ -72,6 +74,14 @@ public static class ActiveInputTracker
     private static readonly Dictionary<KeyRegistryKey, HeldKeyEntry> HeldKeys = new();
     private static readonly Dictionary<MouseRegistryKey, HeldMouseEntry> HeldMouseButtons = new();
 
+    // Zero-allocation backing store for InputHoldOwner.Binary holds (protected by SyncRoot)
+    private static readonly bool[] BinaryHeldVks = new bool[256];
+    private static int _binaryHeldVkCount;
+    private static byte _binaryHeldButtonMask;
+    private static int _binaryLastScreenX;
+    private static int _binaryLastScreenY;
+    private static long _binaryHoldDeadlineUtcTicks;
+
     private static readonly Timer WatchdogTimer;
     private static readonly Timer HandoffTimer;
     private static readonly Timer ActivePanicTimer;
@@ -86,7 +96,10 @@ public static class ActiveInputTracker
     /// <summary>
     /// Deterministic unit-test seams allowing tests to intercept SendInput / PostMessage releases without touching live OS input.
     /// </summary>
+    internal unsafe delegate uint SendInputPtrDelegate(uint nInputs, NativeMethods.INPUT* pInputs, int cbSize);
+
     internal static Func<uint, NativeMethods.INPUT[], int, uint>? SendInputOverride;
+    internal static SendInputPtrDelegate? SendInputPtrOverride;
     internal static Func<IntPtr, uint, IntPtr, IntPtr, bool>? PostMessageOverride;
     internal static bool SuppressPhysicalModifierSweepForTests;
 
@@ -115,7 +128,7 @@ public static class ActiveInputTracker
         {
             lock (SyncRoot)
             {
-                return HeldKeys.Count;
+                return HeldKeys.Count + _binaryHeldVkCount;
             }
         }
     }
@@ -126,7 +139,7 @@ public static class ActiveInputTracker
         {
             lock (SyncRoot)
             {
-                return HeldMouseButtons.Count;
+                return HeldMouseButtons.Count + BitOperations.PopCount(_binaryHeldButtonMask);
             }
         }
     }
@@ -137,7 +150,18 @@ public static class ActiveInputTracker
         {
             lock (SyncRoot)
             {
-                return HeldKeys.Count + HeldMouseButtons.Count;
+                return HeldKeys.Count + _binaryHeldVkCount + HeldMouseButtons.Count + BitOperations.PopCount(_binaryHeldButtonMask);
+            }
+        }
+    }
+
+    public static byte BinaryHeldButtonMask
+    {
+        get
+        {
+            lock (SyncRoot)
+            {
+                return _binaryHeldButtonMask;
             }
         }
     }
@@ -178,6 +202,11 @@ public static class ActiveInputTracker
     {
         lock (SyncRoot)
         {
+            if (vk is >= 0 and < 256 && BinaryHeldVks[vk])
+            {
+                return true;
+            }
+
             foreach (var kv in HeldKeys)
             {
                 if (kv.Value.Vk == vk)
@@ -189,10 +218,28 @@ public static class ActiveInputTracker
         }
     }
 
+    public static bool IsBinaryKeyHeld(int vk)
+    {
+        if (vk is <= 0 or >= 256)
+        {
+            return false;
+        }
+
+        lock (SyncRoot)
+        {
+            return BinaryHeldVks[vk];
+        }
+    }
+
     public static bool IsAnyCtrlHeld()
     {
         lock (SyncRoot)
         {
+            if (BinaryHeldVks[0x11] || BinaryHeldVks[0xA2] || BinaryHeldVks[0xA3])
+            {
+                return true;
+            }
+
             foreach (var kv in HeldKeys)
             {
                 if (PanicBrake.IsCtrlVk(kv.Value.Vk))
@@ -201,6 +248,253 @@ public static class ActiveInputTracker
                 }
             }
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation snapshot of all currently held virtual-key codes across ALL owners
+    /// (Manual, Timeslice, Binary). Writes unique VK codes into <paramref name="destination"/>
+    /// and returns the count written (clamped to <paramref name="destination"/>.Length).
+    /// </summary>
+    public static int SnapshotHeldVksAllOwners(Span<int> destination)
+    {
+        if (destination.Length == 0)
+        {
+            return 0;
+        }
+
+        int count = 0;
+        lock (SyncRoot)
+        {
+            foreach (var kv in HeldKeys)
+            {
+                int vk = kv.Value.Vk;
+                bool duplicate = false;
+                for (int i = 0; i < count; i++)
+                {
+                    if (destination[i] == vk)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate)
+                {
+                    continue;
+                }
+
+                destination[count++] = vk;
+                if (count >= destination.Length)
+                {
+                    return count;
+                }
+            }
+
+            if (_binaryHeldVkCount > 0)
+            {
+                for (int vk = 1; vk < BinaryHeldVks.Length; vk++)
+                {
+                    if (!BinaryHeldVks[vk])
+                    {
+                        continue;
+                    }
+
+                    bool duplicate = false;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (destination[i] == vk)
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (duplicate)
+                    {
+                        continue;
+                    }
+
+                    destination[count++] = vk;
+                    if (count >= destination.Length)
+                    {
+                        return count;
+                    }
+                }
+            }
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// Zero-allocation registration of a single hardware VK hold under <see cref="InputHoldOwner.Binary"/>.
+    /// Returns true if newly registered; false if already held by Binary or invalid VK.
+    /// </summary>
+    public static bool RegisterBinaryHardwareKey(int vk, int? maxHoldMs = null)
+    {
+        if (vk is <= 0 or >= 256)
+        {
+            return false;
+        }
+
+        long deadlineTicks = DateTime.UtcNow.Ticks + (long)NormalizeMaxHoldMs(maxHoldMs) * TimeSpan.TicksPerMillisecond;
+        lock (SyncRoot)
+        {
+            bool newlyAdded = !BinaryHeldVks[vk];
+            if (newlyAdded)
+            {
+                BinaryHeldVks[vk] = true;
+                _binaryHeldVkCount++;
+            }
+
+            _binaryHoldDeadlineUtcTicks = deadlineTicks;
+            EnsureTimersRunningLocked();
+            return newlyAdded;
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation unregistration of a single hardware VK hold under <see cref="InputHoldOwner.Binary"/>.
+    /// Returns true if it was held by Binary and removed.
+    /// </summary>
+    public static bool UnregisterBinaryHardwareKey(int vk)
+    {
+        if (vk is <= 0 or >= 256)
+        {
+            return false;
+        }
+
+        lock (SyncRoot)
+        {
+            if (!BinaryHeldVks[vk])
+            {
+                return false;
+            }
+
+            BinaryHeldVks[vk] = false;
+            _binaryHeldVkCount--;
+            StopTimersIfIdleLocked();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation Set-Diff synchronization for <see cref="InputHoldOwner.Binary"/> hardware keys.
+    /// Populates <paramref name="vksToPress"/> and <paramref name="vksToRelease"/> without heap allocation.
+    /// </summary>
+    public static void SyncBinaryHardwareKeys(
+        ReadOnlySpan<byte> desiredVks,
+        Span<int> vksToPress,
+        out int pressCount,
+        Span<int> vksToRelease,
+        out int releaseCount,
+        int? maxHoldMs = null)
+    {
+        pressCount = 0;
+        releaseCount = 0;
+        long deadlineTicks = DateTime.UtcNow.Ticks + (long)NormalizeMaxHoldMs(maxHoldMs) * TimeSpan.TicksPerMillisecond;
+
+        lock (SyncRoot)
+        {
+            // Release Binary-held VKs absent from desiredVks
+            if (_binaryHeldVkCount > 0)
+            {
+                for (int vk = 1; vk < BinaryHeldVks.Length; vk++)
+                {
+                    if (!BinaryHeldVks[vk])
+                    {
+                        continue;
+                    }
+
+                    bool stillDesired = false;
+                    for (int i = 0; i < desiredVks.Length; i++)
+                    {
+                        if (desiredVks[i] == vk)
+                        {
+                            stillDesired = true;
+                            break;
+                        }
+                    }
+
+                    if (!stillDesired)
+                    {
+                        BinaryHeldVks[vk] = false;
+                        _binaryHeldVkCount--;
+                        if (!HeldKeys.ContainsKey(new KeyRegistryKey(true, IntPtr.Zero, vk)) &&
+                            releaseCount < vksToRelease.Length)
+                        {
+                            vksToRelease[releaseCount++] = vk;
+                        }
+                    }
+                }
+            }
+
+            // Press newly desired VKs not yet in BinaryHeldVks
+            for (int i = 0; i < desiredVks.Length; i++)
+            {
+                int vk = desiredVks[i];
+                if (vk is <= 0 or >= 255)
+                {
+                    continue;
+                }
+
+                if (!BinaryHeldVks[vk])
+                {
+                    BinaryHeldVks[vk] = true;
+                    _binaryHeldVkCount++;
+                    if (pressCount < vksToPress.Length)
+                    {
+                        vksToPress[pressCount++] = vk;
+                    }
+                }
+            }
+
+            if (_binaryHeldVkCount > 0 || _binaryHeldButtonMask != 0)
+            {
+                _binaryHoldDeadlineUtcTicks = deadlineTicks;
+                EnsureTimersRunningLocked();
+            }
+            else
+            {
+                StopTimersIfIdleLocked();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation Set-Diff synchronization for <see cref="InputHoldOwner.Binary"/> hardware mouse buttons.
+    /// Bitmask layout: b0=LMB, b1=RMB, b2=MMB, b3=X1, b4=X2.
+    /// </summary>
+    public static byte SyncBinaryHardwareMouseButtons(
+        byte desiredMask,
+        int screenX,
+        int screenY,
+        out byte buttonsToPress,
+        out byte buttonsToRelease,
+        int? maxHoldMs = null)
+    {
+        byte masked = (byte)(desiredMask & 0x1F);
+        long deadlineTicks = DateTime.UtcNow.Ticks + (long)NormalizeMaxHoldMs(maxHoldMs) * TimeSpan.TicksPerMillisecond;
+
+        lock (SyncRoot)
+        {
+            byte previous = _binaryHeldButtonMask;
+            buttonsToPress = (byte)(masked & ~previous);
+            buttonsToRelease = (byte)(previous & ~masked);
+            _binaryHeldButtonMask = masked;
+            _binaryLastScreenX = screenX;
+            _binaryLastScreenY = screenY;
+
+            if (_binaryHeldVkCount > 0 || _binaryHeldButtonMask != 0)
+            {
+                _binaryHoldDeadlineUtcTicks = deadlineTicks;
+                EnsureTimersRunningLocked();
+            }
+            else
+            {
+                StopTimersIfIdleLocked();
+            }
+
+            return previous;
         }
     }
 
@@ -533,8 +827,8 @@ public static class ActiveInputTracker
     }
 
     /// <summary>
-    /// Arms a non-blocking post-ActionLock handoff snapshot for <paramref name="handoffGraceMs"/>.
-    /// Caller MUST hold ReleaseDispatchGate or invoke from within ActionLock after slice completion.
+    /// Arms a non-blocking post-lock handoff snapshot for <paramref name="handoffGraceMs"/>.
+    /// Caller MUST hold ReleaseDispatchGate or invoke from within the caller serialization lock after slice completion.
     /// </summary>
     internal static bool ArmHandoff(
         bool isHardware,
@@ -605,7 +899,7 @@ public static class ActiveInputTracker
     }
 
     /// <summary>
-    /// Attempts to claim an armed post-ActionLock handoff snapshot for Batch N+1.
+    /// Attempts to claim an armed post-lock handoff snapshot for Batch N+1.
     /// If scope matches and snapshot has not expired, disarms the timer and returns the retained canonical tokens (0 syscalls).
     /// If scope mismatches or snapshot expired prior to timer execution, immediately dispatches UP under ReleaseDispatchGate.
     /// </summary>
@@ -689,7 +983,7 @@ public static class ActiveInputTracker
     }
 
     /// <summary>
-    /// Synchronously revokes and drains any pending post-ActionLock handoff holds under ReleaseDispatchGate
+    /// Synchronously revokes and drains any pending post-lock handoff holds under ReleaseDispatchGate
     /// before a non-timeslice injecting tool executes. Manual holds (Owner == Manual) are preserved.
     /// </summary>
     public static int CancelAndDrainPendingHandoff()
@@ -768,6 +1062,52 @@ public static class ActiveInputTracker
         }
     }
 
+    /// <summary>
+    /// Releases all held keys and mouse buttons belonging to the specified <paramref name="owner"/>.
+    /// Other owners' holds remain untouched.
+    /// </summary>
+    public static ReleaseInputsResult ReleaseOwner(InputHoldOwner owner)
+    {
+        if (owner == InputHoldOwner.Timeslice)
+        {
+            return ReleaseSubset(null);
+        }
+
+        lock (ReleaseDispatchGate)
+        {
+            List<HeldKeyEntry>? keysToRelease = null;
+            List<HeldMouseEntry>? buttonsToRelease = null;
+
+            lock (SyncRoot)
+            {
+                if (owner == InputHoldOwner.Binary)
+                {
+                    ExtractBinaryEntriesLocked(ref keysToRelease, ref buttonsToRelease, skipHardwareVksInHeldKeys: true);
+                }
+                else
+                {
+                    ExtractEntriesByOwnerLocked(owner, ref keysToRelease, ref buttonsToRelease);
+                }
+
+                StopTimersIfIdleLocked();
+            }
+
+            var releasedKeyNames = new List<string>();
+            var releasedButtonNames = new List<string>();
+            if (keysToRelease != null || buttonsToRelease != null)
+            {
+                DispatchReleases(keysToRelease ?? [], buttonsToRelease ?? [], releasedKeyNames, releasedButtonNames, []);
+            }
+
+            return new ReleaseInputsResult
+            {
+                ReleasedKeys = releasedKeyNames,
+                ReleasedMouseButtons = releasedButtonNames,
+                Count = releasedKeyNames.Count + releasedButtonNames.Count
+            };
+        }
+    }
+
     internal static ReleaseInputsResult EmergencyReleaseAllFromPanic() =>
         ReleaseAllCore();
 
@@ -793,6 +1133,19 @@ public static class ActiveInputTracker
                 buttonsToRelease = [.. HeldMouseButtons.Values];
                 HeldKeys.Clear();
                 HeldMouseButtons.Clear();
+
+                List<HeldKeyEntry>? binaryKeys = null;
+                List<HeldMouseEntry>? binaryButtons = null;
+                ExtractBinaryEntriesLocked(ref binaryKeys, ref binaryButtons, skipHardwareVksInHeldKeys: false);
+                if (binaryKeys != null)
+                {
+                    keysToRelease.AddRange(binaryKeys);
+                }
+                if (binaryButtons != null)
+                {
+                    buttonsToRelease.AddRange(binaryButtons);
+                }
+
                 StopTimersIfIdleLocked();
             }
 
@@ -892,7 +1245,7 @@ public static class ActiveInputTracker
             bool shouldCheck;
             lock (SyncRoot)
             {
-                shouldCheck = HeldKeys.Count > 0 || HeldMouseButtons.Count > 0 || _armedHandoff != null;
+                shouldCheck = HeldKeys.Count > 0 || HeldMouseButtons.Count > 0 || _binaryHeldVkCount > 0 || _binaryHeldButtonMask != 0 || _armedHandoff != null;
                 if (!shouldCheck)
                 {
                     StopTimersIfIdleLocked();
@@ -952,6 +1305,11 @@ public static class ActiveInputTracker
                         {
                             HeldMouseButtons.Remove(new MouseRegistryKey(entry.IsHardware, entry.TargetHwnd, entry.Button));
                         }
+                    }
+
+                    if ((_binaryHeldVkCount > 0 || _binaryHeldButtonMask != 0) && now.Ticks >= _binaryHoldDeadlineUtcTicks)
+                    {
+                        ExtractBinaryEntriesLocked(ref expiredKeys, ref expiredButtons, skipHardwareVksInHeldKeys: true);
                     }
 
                     if (_armedHandoff != null && Stopwatch.GetTimestamp() > _armedHandoff.ExpiresQpcTicks + Stopwatch.Frequency)
@@ -1069,6 +1427,131 @@ public static class ActiveInputTracker
                 {
                     HeldMouseButtons.Remove(removeBtns[i]);
                 }
+            }
+        }
+    }
+
+    private static void ExtractEntriesByOwnerLocked(
+        InputHoldOwner owner,
+        ref List<HeldKeyEntry>? keysToRelease,
+        ref List<HeldMouseEntry>? buttonsToRelease)
+    {
+        if (HeldKeys.Count > 0)
+        {
+            List<KeyRegistryKey>? removeKeys = null;
+            foreach (var kv in HeldKeys)
+            {
+                if (kv.Value.Owner == owner)
+                {
+                    keysToRelease ??= [];
+                    keysToRelease.Add(kv.Value);
+                    removeKeys ??= [];
+                    removeKeys.Add(kv.Key);
+                }
+            }
+            if (removeKeys != null)
+            {
+                for (int i = 0; i < removeKeys.Count; i++)
+                {
+                    HeldKeys.Remove(removeKeys[i]);
+                }
+            }
+        }
+
+        if (HeldMouseButtons.Count > 0)
+        {
+            List<MouseRegistryKey>? removeBtns = null;
+            foreach (var kv in HeldMouseButtons)
+            {
+                if (kv.Value.Owner == owner)
+                {
+                    buttonsToRelease ??= [];
+                    buttonsToRelease.Add(kv.Value);
+                    removeBtns ??= [];
+                    removeBtns.Add(kv.Key);
+                }
+            }
+            if (removeBtns != null)
+            {
+                for (int i = 0; i < removeBtns.Count; i++)
+                {
+                    HeldMouseButtons.Remove(removeBtns[i]);
+                }
+            }
+        }
+    }
+
+    private static void ExtractBinaryEntriesLocked(
+        ref List<HeldKeyEntry>? keysToRelease,
+        ref List<HeldMouseEntry>? buttonsToRelease,
+        bool skipHardwareVksInHeldKeys)
+    {
+        if (_binaryHeldVkCount > 0)
+        {
+            for (int vk = 1; vk < BinaryHeldVks.Length; vk++)
+            {
+                if (!BinaryHeldVks[vk])
+                {
+                    continue;
+                }
+
+                BinaryHeldVks[vk] = false;
+                if (skipHardwareVksInHeldKeys && HeldKeys.ContainsKey(new KeyRegistryKey(true, IntPtr.Zero, vk)))
+                {
+                    continue;
+                }
+
+                string label = FormatVkName(vk);
+                keysToRelease ??= [];
+                keysToRelease.Add(new HeldKeyEntry(
+                    true,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    vk,
+                    label,
+                    label.ToLowerInvariant(),
+                    InputHoldOwner.Binary,
+                    DateTime.UtcNow));
+            }
+
+            _binaryHeldVkCount = 0;
+        }
+
+        if (_binaryHeldButtonMask != 0)
+        {
+            byte mask = _binaryHeldButtonMask;
+            _binaryHeldButtonMask = 0;
+            int sx = _binaryLastScreenX;
+            int sy = _binaryLastScreenY;
+
+            ReadOnlySpan<(byte Bit, string Name, string Token)> bitMap =
+            [
+                (0x01, "left", "lmb"),
+                (0x02, "right", "rmb"),
+                (0x04, "middle", "mmb"),
+                (0x08, "x1", "x1"),
+                (0x10, "x2", "x2")
+            ];
+
+            for (int i = 0; i < bitMap.Length; i++)
+            {
+                if ((mask & bitMap[i].Bit) == 0)
+                {
+                    continue;
+                }
+
+                buttonsToRelease ??= [];
+                buttonsToRelease.Add(new HeldMouseEntry(
+                    true,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    bitMap[i].Name,
+                    bitMap[i].Token,
+                    InputHoldOwner.Binary,
+                    sx,
+                    sy,
+                    IntPtr.Zero,
+                    DateTime.UtcNow));
             }
         }
     }
@@ -1216,12 +1699,23 @@ public static class ActiveInputTracker
 
     internal static NativeMethods.INPUT BuildHardwareMouseUpInput(string button, int screenX, int screenY)
     {
+        uint mouseData = 0;
         uint upFlag = button switch
         {
             "right" => NativeMethods.MOUSEEVENTF_RIGHTUP,
             "middle" => NativeMethods.MOUSEEVENTF_MIDDLEUP,
+            "x1" => NativeMethods.MOUSEEVENTF_XUP,
+            "x2" => NativeMethods.MOUSEEVENTF_XUP,
             _ => NativeMethods.MOUSEEVENTF_LEFTUP
         };
+        if (button == "x1")
+        {
+            mouseData = NativeMethods.XBUTTON1;
+        }
+        else if (button == "x2")
+        {
+            mouseData = NativeMethods.XBUTTON2;
+        }
 
         var (normX, normY, absFlags) = InputInjector.NormalizeScreenPointForSendInput(screenX, screenY);
         return new NativeMethods.INPUT
@@ -1233,7 +1727,7 @@ public static class ActiveInputTracker
                 {
                     dx = normX,
                     dy = normY,
-                    mouseData = 0,
+                    mouseData = mouseData,
                     dwFlags = upFlag | (absFlags & ~NativeMethods.MOUSEEVENTF_MOVE),
                     time = 0,
                     dwExtraInfo = UIntPtr.Zero
@@ -1259,7 +1753,7 @@ public static class ActiveInputTracker
 
     private static void StopTimersIfIdleLocked()
     {
-        bool isIdle = HeldKeys.Count == 0 && HeldMouseButtons.Count == 0 && _armedHandoff == null;
+        bool isIdle = HeldKeys.Count == 0 && HeldMouseButtons.Count == 0 && _binaryHeldVkCount == 0 && _binaryHeldButtonMask == 0 && _armedHandoff == null;
         if (isIdle)
         {
             if (_watchdogActive)
@@ -1337,6 +1831,7 @@ public static class ActiveInputTracker
     internal static void ResetTestHooks()
     {
         Volatile.Write(ref SendInputOverride, null);
+        Volatile.Write(ref SendInputPtrOverride, null);
         Volatile.Write(ref PostMessageOverride, null);
         SuppressPhysicalModifierSweepForTests = false;
     }

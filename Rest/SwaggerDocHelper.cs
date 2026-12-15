@@ -1,3 +1,5 @@
+using TerkirdoComputer.Core;
+
 namespace TerkirdoComputer.Rest;
 
 public static class SwaggerDocHelper
@@ -9,8 +11,56 @@ public static class SwaggerDocHelper
   "openapi": "3.0.3",
   "info": {
     "title": "TerkirdoComputer REST & WebSocket Real-Time I/O API",
-    "description": "Zero-Dependency Windows Computer Use & Pure Real-Time I/O Engine (25-Tool Suite) REST + Full-Duplex WebSocket Daemon by Terukirdo.",
-    "version": "2.1.0"
+    "description": "Zero-Dependency Windows Computer Use & Pure Real-Time I/O Engine ({{BuildInfo.SuiteLabel}}) REST + Full-Duplex WebSocket Daemon by Terukirdo.",
+    "version": "{{BuildInfo.Version}}"
+  },
+  "x-tkin-layout": {
+    "name": "TKIN",
+    "format": "<IBBHIiihBB6BH",
+    "endianness": "little",
+    "packetBytes": 32,
+    "magic": "0x4E494B54",
+    "magicAscii": "TKIN",
+    "version": 1,
+    "ops": {
+      "MouseMoveRel": 1,
+      "MouseMoveAbs": 2,
+      "MouseButton": 3,
+      "MouseWheel": 4,
+      "KeySetState": 5,
+      "KeyTap": 6,
+      "CombinedTick": 7,
+      "ReleaseAll": 8,
+      "Ping": 255
+    },
+    "coordSpaces": {
+      "Screen": 0,
+      "Window": 1,
+      "Client": 2,
+      "Image": 3,
+      "Normalized": 4,
+      "Vlm1000": 5
+    },
+    "flags": {
+      "CoordSpaceMask": "0x0007",
+      "IsAbsolute": "0x0008",
+      "ApplyButtons": "0x0010",
+      "ApplyKeys": "0x0020",
+      "KeysAreTap": "0x0040",
+      "FocusInterlock": "0x0080",
+      "RequestAck": "0x0100",
+      "WheelHoriz": "0x0200",
+      "UseScanCode": "0x0400",
+      "ReservedMask": "0xF800"
+    },
+    "buttons": {
+      "Left": "0x01",
+      "Right": "0x02",
+      "Middle": "0x04",
+      "X1": "0x08",
+      "X2": "0x10",
+      "ReservedMask": "0xE0"
+    }
   },
   "servers": [
     {
@@ -43,7 +93,7 @@ public static class SwaggerDocHelper
         "summary": "Daemon Health Check",
         "security": [],
         "responses": {
-          "200": { "description": "Daemon is healthy" }
+          "200": { "description": "Daemon is healthy or draining" }
         }
       }
     },
@@ -68,11 +118,78 @@ public static class SwaggerDocHelper
         }
       }
     },
+    "/openapi.json": {
+      "get": {
+        "summary": "OpenAPI 3.0.3 Specification JSON",
+        "security": [],
+        "responses": {
+          "200": { "description": "OpenAPI 3.0.3 JSON document" }
+        }
+      }
+    },
+    "/swagger": {
+      "get": {
+        "summary": "Interactive Swagger UI",
+        "security": [],
+        "responses": {
+          "200": { "description": "Swagger UI HTML" }
+        }
+      }
+    },
+    "/swagger/index.html": {
+      "get": {
+        "summary": "Interactive Swagger UI (Index Alias)",
+        "security": [],
+        "responses": {
+          "200": { "description": "Swagger UI HTML" }
+        }
+      }
+    },
     "/api/doctor": {
       "get": {
         "summary": "Windows Runtime Environment Diagnostics",
         "responses": {
           "200": { "description": "Runtime diagnostics output" }
+        }
+      }
+    },
+    "/api/daemon/status": {
+      "get": {
+        "summary": "Loopback-Only Authenticated Daemon Runtime Status",
+        "description": "Returns live daemon lifecycle state, PID, process creation time, instanceId, active WebSocket session count, and held input count. Restricted to loopback callers even when --allow-remote is enabled.",
+        "responses": {
+          "200": { "description": "Live daemon status JSON" },
+          "401": { "description": "Missing or invalid Bearer token" },
+          "403": { "description": "Non-loopback caller rejected (urn:terkirdo:error:daemon-stop-forbidden)" }
+        }
+      }
+    },
+    "/api/daemon/stop": {
+      "post": {
+        "summary": "Loopback-Only Authenticated Graceful Daemon Shutdown",
+        "description": "Verifies loopback caller, loopback Origin, Content-Type: application/json, and exact instanceId match, marks daemon draining (HTTP 503 + Retry-After: 1 on subsequent calls), flushes 202 Accepted, and executes deterministic ordered teardown.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["instanceId"],
+                "properties": {
+                  "instanceId": { "type": "string", "description": "Active daemon instanceId from serve.json or GET /api/daemon/status" },
+                  "instance_id": { "type": "string", "description": "snake_case alias for instanceId" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": { "description": "Shutdown accepted; daemon is draining" },
+          "400": { "description": "Malformed JSON or conflicting instanceId/instance_id aliases" },
+          "401": { "description": "Missing or invalid Bearer token" },
+          "403": { "description": "Non-loopback caller or forbidden Origin (urn:terkirdo:error:daemon-stop-forbidden)" },
+          "409": { "description": "InstanceId mismatch (urn:terkirdo:error:daemon-instance-mismatch)" },
+          "415": { "description": "Content-Type is not application/json" }
         }
       }
     },
@@ -116,64 +233,78 @@ public static class SwaggerDocHelper
     "/api/apps/state": {
       "get": {
         "summary": "Get Application UI & Game Canvas Snapshot by Query PID or App Name",
-        "description": "Concatenation-free query-parameter alias for getting an application's window/client bounds, UI Automation tree, and Base64 screenshot using ?pid=<id> (from GET /api/apps items[i].pid) or ?app=<name>.",
+        "description": "Concatenation-free query-parameter alias for getting an application's window/client bounds, UI Automation tree, cursor state, capture geometry/scale, and Base64 screenshot using ?pid=<id> or ?app=<name>.",
         "parameters": [
           { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Strict target integer PID from GET /api/apps items[i].pid (recommended)" },
           { "name": "app", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Process name, window title, numeric PID, or strict 'pid:<id>'" },
           { "name": "text_limit", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Max characters (integer or 'max')" },
           { "name": "max_tree_nodes", "in": "query", "required": false, "schema": { "type": "integer", "default": 1200 } },
           { "name": "max_tree_depth", "in": "query", "required": false, "schema": { "type": "integer", "default": 64 } },
-          { "name": "include_ax", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "Set false to skip UI Automation tree traversal and return screenshot only" },
-          { "name": "include_screenshot", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "Set false to skip screenshot capture for fast UIA-only queries" },
-          { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, captures pure client canvas excluding title bar and DWM shadow borders" },
-          { "name": "window_placement", "in": "query", "required": false, "schema": { "type": "string", "enum": ["keep", "agent_display", "restore"], "default": "keep" }, "description": "Window placement policy for this observation" },
-          { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI X coordinate in pixels" },
-          { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI Y coordinate in pixels" },
-          { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI width in pixels (> 0)" },
-          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI height in pixels (> 0)" },
-          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
+          { "name": "include_ax", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "include_screenshot", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "window_placement", "in": "query", "required": false, "schema": { "type": "string", "enum": ["keep", "agent_display", "restore"], "default": "keep" } },
+          { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "include_cursor", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "draw_cursor", "in": "query", "required": false, "schema": { "type": "boolean" } },
+          { "name": "capture_backend", "in": "query", "required": false, "schema": { "type": "string", "enum": ["auto", "wgc", "dxgi", "print_window"], "default": "auto" } },
+          { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
+          { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } }
         ],
         "responses": {
           "200": { "description": "Application snapshot JSON" },
-          "400": { "description": "Missing or invalid arguments (RFC 7807 ProblemDetails)" },
-          "404": { "description": "Application not found (RFC 7807 ProblemDetails)" }
+          "400": { "description": "Missing/invalid arguments or invalid capture_backend (RFC 7807 ProblemDetails)" },
+          "404": { "description": "Application not found (RFC 7807 ProblemDetails)" },
+          "409": { "description": "Window minimized (urn:terkirdo:error:window-minimized)" },
+          "422": { "description": "Requested capture_backend unsupported on current window/host" }
         }
       }
     },
     "/api/apps/{query}/state": {
       "get": {
         "summary": "Get Application UI & Game Canvas Snapshot",
-        "description": "Returns window bounds, client bounds/offset, window state flags, UI Automation tree, and Base64 screenshot (PNG or JPEG per OcuConfig, with optional client_only pure game canvas crop and ROI).",
+        "description": "Returns window bounds, client bounds/offset, cursor state, capture geometry/scale, UI Automation tree, and Base64 screenshot.",
         "parameters": [
-          { "name": "query", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Process name, window title, numeric PID, or strict 'pid:<id>'" },
-          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Optional strict integer PID override" },
-          { "name": "text_limit", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Max characters (integer or 'max')" },
+          { "name": "query", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "text_limit", "in": "query", "required": false, "schema": { "type": "string" } },
           { "name": "max_tree_nodes", "in": "query", "required": false, "schema": { "type": "integer", "default": 1200 } },
           { "name": "max_tree_depth", "in": "query", "required": false, "schema": { "type": "integer", "default": 64 } },
-          { "name": "include_ax", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "Set false to skip UI Automation tree traversal and return screenshot only" },
-          { "name": "include_screenshot", "in": "query", "required": false, "schema": { "type": "boolean", "default": true }, "description": "Set false to skip screenshot capture for fast UIA-only queries" },
-          { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, captures pure client canvas excluding title bar and DWM shadow borders" },
-          { "name": "window_placement", "in": "query", "required": false, "schema": { "type": "string", "enum": ["keep", "agent_display", "restore"], "default": "keep" }, "description": "Window placement policy for this observation" },
-          { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI X coordinate in pixels" },
-          { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI Y coordinate in pixels" },
-          { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI width in pixels (> 0)" },
-          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" }, "description": "Optional window/client-relative ROI height in pixels (> 0)" },
-          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
+          { "name": "include_ax", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "include_screenshot", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "window_placement", "in": "query", "required": false, "schema": { "type": "string", "enum": ["keep", "agent_display", "restore"], "default": "keep" } },
+          { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_width", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" } },
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "include_cursor", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "draw_cursor", "in": "query", "required": false, "schema": { "type": "boolean" } },
+          { "name": "capture_backend", "in": "query", "required": false, "schema": { "type": "string", "enum": ["auto", "wgc", "dxgi", "print_window"], "default": "auto" } },
+          { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
+          { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } }
         ],
         "responses": {
           "200": { "description": "Application snapshot JSON" },
-          "400": { "description": "Invalid arguments" },
-          "404": { "description": "Application not found" }
+          "400": { "description": "Invalid arguments or capture_backend" },
+          "404": { "description": "Application not found" },
+          "409": { "description": "Window minimized" },
+          "422": { "description": "Unsupported capture_backend" }
         }
       }
     },
     "/api/apps/screenshot": {
       "get": {
         "summary": "Get Raw Window, Client Canvas, or ROI Screenshot by Query PID or App Name",
-        "description": "Concatenation-free query-parameter alias returning raw image/png or image/jpeg binary stream directly using ?pid=<id> (from GET /api/apps items[i].pid) or ?app=<name>, supporting client_only, optional ROI, and ensure_fresh_after_focus.",
+        "description": "Returns raw image/png or image/jpeg binary stream directly using ?pid=<id> or ?app=<name>, populates CaptureCoordinateBasis, and emits X-Terkirdo-* geometry/backend/cursor headers.",
         "parameters": [
-          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Strict target integer PID from GET /api/apps items[i].pid (recommended)" },
-          { "name": "app", "in": "query", "required": false, "schema": { "type": "string" }, "description": "Process name, window title, numeric PID, or strict 'pid:<id>'" },
+          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "app", "in": "query", "required": false, "schema": { "type": "string" } },
           { "name": "client_only", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
           { "name": "region_x", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "region_y", "in": "query", "required": false, "schema": { "type": "number" } },
@@ -181,29 +312,45 @@ public static class SwaggerDocHelper
           { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
           { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } },
-          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "include_cursor", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "draw_cursor", "in": "query", "required": false, "schema": { "type": "boolean" } },
+          { "name": "capture_backend", "in": "query", "required": false, "schema": { "type": "string", "enum": ["auto", "wgc", "dxgi", "print_window"], "default": "auto" } }
         ],
         "responses": {
           "200": {
-            "description": "Direct image stream (PNG or JPEG)",
+            "description": "Direct image stream (PNG or JPEG) with X-Terkirdo-* geometry & cursor headers",
+            "headers": {
+              "X-Terkirdo-Image-Width": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Image-Height": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Scale-X": { "schema": { "type": "string" } },
+              "X-Terkirdo-Scale-Y": { "schema": { "type": "string" } },
+              "X-Terkirdo-Capture-Width": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Capture-Height": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Coordinate-Space": { "schema": { "type": "string" } },
+              "X-Terkirdo-Capture-Backend": { "schema": { "type": "string" } },
+              "X-Terkirdo-Origin-X": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Origin-Y": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Cursor-X": { "schema": { "type": "string" } },
+              "X-Terkirdo-Cursor-Y": { "schema": { "type": "string" } },
+              "X-Terkirdo-Cursor-Mode": { "schema": { "type": "string" } }
+            },
             "content": {
-              "image/png": {
-                "schema": { "type": "string", "format": "binary" }
-              },
-              "image/jpeg": {
-                "schema": { "type": "string", "format": "binary" }
-              }
+              "image/png": { "schema": { "type": "string", "format": "binary" } },
+              "image/jpeg": { "schema": { "type": "string", "format": "binary" } }
             }
           },
-          "400": { "description": "Missing/invalid target PID or ROI/format arguments (RFC 7807 ProblemDetails)" },
-          "404": { "description": "Application not found or screenshot unavailable" }
+          "400": { "description": "Missing/invalid arguments or capture_backend" },
+          "404": { "description": "Application not found or screenshot unavailable" },
+          "409": { "description": "Window minimized" },
+          "422": { "description": "Unsupported capture_backend" }
         }
       }
     },
     "/api/apps/{query}/screenshot": {
       "get": {
         "summary": "Get Raw Window, Client Canvas, or ROI Screenshot",
-        "description": "Returns raw image/png or image/jpeg binary stream directly without Base64 roundtrip, supporting client_only pure game canvas crop, optional ROI, and ensure_fresh_after_focus.",
+        "description": "Returns raw image/png or image/jpeg binary stream directly without Base64 roundtrip, populates CaptureCoordinateBasis, and emits X-Terkirdo-* geometry/backend/cursor headers.",
         "parameters": [
           { "name": "query", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
@@ -214,29 +361,45 @@ public static class SwaggerDocHelper
           { "name": "region_height", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
           { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } },
-          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false }, "description": "If true, actively pumps DXGI SurfaceFrameGeneration up to 80ms after a foreground switch before capturing" }
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "include_cursor", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "draw_cursor", "in": "query", "required": false, "schema": { "type": "boolean" } },
+          { "name": "capture_backend", "in": "query", "required": false, "schema": { "type": "string", "enum": ["auto", "wgc", "dxgi", "print_window"], "default": "auto" } }
         ],
         "responses": {
           "200": {
-            "description": "Direct image stream (PNG or JPEG)",
+            "description": "Direct image stream (PNG or JPEG) with X-Terkirdo-* geometry & cursor headers",
+            "headers": {
+              "X-Terkirdo-Image-Width": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Image-Height": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Scale-X": { "schema": { "type": "string" } },
+              "X-Terkirdo-Scale-Y": { "schema": { "type": "string" } },
+              "X-Terkirdo-Capture-Width": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Capture-Height": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Coordinate-Space": { "schema": { "type": "string" } },
+              "X-Terkirdo-Capture-Backend": { "schema": { "type": "string" } },
+              "X-Terkirdo-Origin-X": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Origin-Y": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Cursor-X": { "schema": { "type": "string" } },
+              "X-Terkirdo-Cursor-Y": { "schema": { "type": "string" } },
+              "X-Terkirdo-Cursor-Mode": { "schema": { "type": "string" } }
+            },
             "content": {
-              "image/png": {
-                "schema": { "type": "string", "format": "binary" }
-              },
-              "image/jpeg": {
-                "schema": { "type": "string", "format": "binary" }
-              }
+              "image/png": { "schema": { "type": "string", "format": "binary" } },
+              "image/jpeg": { "schema": { "type": "string", "format": "binary" } }
             }
           },
-          "400": { "description": "Invalid pid, ROI, or format arguments" },
-          "404": { "description": "Application not found or screenshot unavailable" }
+          "400": { "description": "Invalid pid, ROI, format, or capture_backend arguments" },
+          "404": { "description": "Application not found or screenshot unavailable" },
+          "409": { "description": "Window minimized" },
+          "422": { "description": "Unsupported capture_backend" }
         }
       }
     },
     "/api/actions/click": {
       "post": {
         "summary": "Perform Mouse Click or Stateful Hold/Release",
-        "description": "Click, press down, or release a mouse button by element_index or pixel coordinates (x, y) in window, client, or screen space.",
+        "description": "Click, press down, or release a mouse button by element_index or coordinates (x, y) in any of the 6 coordinate_space modes (window, client, screen, image, normalized, vlm1000).",
         "requestBody": {
           "required": true,
           "content": {
@@ -249,14 +412,16 @@ public static class SwaggerDocHelper
                   "element_index": { "type": "string" },
                   "x": { "type": "number" },
                   "y": { "type": "number" },
-                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
                   "click_count": { "type": "integer", "default": 1 },
                   "mouse_button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
                   "button_state": { "type": "string", "enum": ["click", "down", "up"], "default": "click" },
                   "hold_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
                   "click_method": { "type": "string", "enum": ["auto", "accessibility", "app_post", "stealth", "global", "hardware"], "default": "auto" },
                   "humanize": { "oneOf": [ { "type": "boolean" }, { "type": "string", "enum": ["none", "subtle", "natural", "fast"] } ] },
-                  "skip_snapshot": { "type": "boolean", "default": false, "description": "Skip post-action UIA tree rebuild and screenshot capture" }
+                  "skip_snapshot": { "type": "boolean", "default": false }
                 }
               }
             }
@@ -264,15 +429,16 @@ public static class SwaggerDocHelper
         },
         "responses": {
           "200": { "description": "Result snapshot or fast ack after click" },
-          "400": { "description": "Invalid click parameters" },
-          "404": { "description": "Target application/PID not found" }
+          "400": { "description": "Invalid click parameters or coordinate out of range" },
+          "404": { "description": "Target application/PID not found" },
+          "409": { "description": "Stale image geometry or emergency stop" }
         }
       }
     },
     "/api/actions/move-mouse": {
       "post": {
         "summary": "Move Mouse Cursor or Rotate 3D Game Camera",
-        "description": "Move cursor to window/client/screen (x, y) coordinates or send pure RawInput relative motion (delta_x, delta_y) via SendInput(MOUSEEVENTF_MOVE) for 3D FPS/TPS camera rotation.",
+        "description": "Move cursor to (x, y) in window/client/screen/image/normalized/vlm1000 space or send pure RawInput relative motion (delta_x, delta_y).",
         "requestBody": {
           "required": true,
           "content": {
@@ -284,7 +450,9 @@ public static class SwaggerDocHelper
                   "pid": { "type": "integer", "minimum": 1 },
                   "x": { "type": "number" },
                   "y": { "type": "number" },
-                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
                   "delta_x": { "type": "number" },
                   "delta_y": { "type": "number" },
                   "steps": { "type": "integer", "minimum": 1, "maximum": 240, "default": 1 },
@@ -300,7 +468,8 @@ public static class SwaggerDocHelper
         "responses": {
           "200": { "description": "Mouse movement executed" },
           "400": { "description": "Invalid movement parameters" },
-          "404": { "description": "Target application/PID not found" }
+          "404": { "description": "Target application/PID not found" },
+          "409": { "description": "Stale image geometry" }
         }
       }
     },
@@ -325,7 +494,9 @@ public static class SwaggerDocHelper
                     "items": { "type": "object" }
                   },
                   "interval_ms": { "type": "number", "minimum": 0, "maximum": 5000, "default": 16.6667 },
-                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
                   "method": { "type": "string", "enum": ["hardware", "global", "stealth", "app_post", "auto"], "default": "hardware" },
                   "mouse_button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
                   "hold_button": { "type": "boolean", "default": false },
@@ -339,14 +510,15 @@ public static class SwaggerDocHelper
         "responses": {
           "200": { "description": "Trajectory execution metrics including maxDriftMs" },
           "400": { "description": "Invalid trajectory parameters" },
-          "404": { "description": "Target application/PID not found" }
+          "404": { "description": "Target application/PID not found" },
+          "409": { "description": "Stale image geometry" }
         }
       }
     },
     "/api/actions/timeslices": {
       "post": {
         "summary": "Execute Stateful QPC-Scheduled Multi-Input Timeslices (Set-Diff, FocusInterlock & PanicBrake)",
-        "description": "Executes 1..600 fixed/variable-cadence slices (8..1000ms per slice, <= 30s batch cap) with Set-Diff hold continuity, intra-slice tap pulses, zero-remainder SplitEvenly 3D deltas, 2D client/window/screen coordinates, non-blocking post-ActionLock handoff_grace_ms, PID-aware FocusInterlock, ensure_fresh_after_focus, and Ctrl+F12 PanicBrake safety.",
+        "description": "Executes 1..600 fixed/variable-cadence slices (8..1000ms per slice, <= 30s batch cap) with Set-Diff hold continuity, intra-slice tap pulses, zero-remainder SplitEvenly 3D deltas, 6-value coordinate_space, non-blocking post-ActionLock handoff_grace_ms, PID-aware FocusInterlock, ensure_fresh_after_focus, and Ctrl+F12 PanicBrake safety.",
         "requestBody": {
           "required": true,
           "content": {
@@ -358,7 +530,9 @@ public static class SwaggerDocHelper
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
                   "method": { "type": "string", "enum": ["hardware", "global", "stealth", "app_post", "auto"], "default": "hardware" },
-                  "coordinate_space": { "type": "string", "enum": ["client", "window", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
                   "slice_ms": { "type": "number", "minimum": 8.0, "maximum": 1000.0, "default": 33.3333 },
                   "tap_ms": { "type": "number" },
                   "total_delta_x": { "type": "number" },
@@ -386,14 +560,14 @@ public static class SwaggerDocHelper
           "400": { "description": "RFC 7807 ProblemDetails (invalid-slice-bounds, reserved-chord, unsupported-with-mode, conflicting-pointer-fields, invalid-key-token)" },
           "404": { "description": "Target application/PID not found" },
           "408": { "description": "ActionLock acquisition timeout (35000ms)" },
-          "409": { "description": "Runtime interruption TimesliceBatchResult (focus_lost, focus_timeout, target_closed, emergency_stopped, cancelled)" }
+          "409": { "description": "Runtime interruption TimesliceBatchResult or stale image geometry" }
         }
       }
     },
     "/ws/control": {
       "get": {
-        "summary": "Real-Time Full-Duplex WebSocket Control & Binary Frame Stream (TKRF)",
-        "description": "RFC 6455 full-duplex WebSocket endpoint supporting JSON control commands (ping, click, move_mouse, press_key, type_text, drag, scroll, follow_trajectory, execute_timeslices, batch_actions, release_inputs, probe_screen, wait_for, manage_shared_frame, subscribe_frames, unsubscribe_frames), Ctrl+F12 emergency_stopped broadcast events, atomic single-agent takeover (Close 4001), CSWSH Origin protection, and 32-byte TKRF (<IBBHIHHQii) binary frame streaming.",
+        "summary": "Real-Time Full-Duplex WebSocket Control, TKIN v1 Binary Input & TKRF Binary Frame Stream",
+        "description": "RFC 6455 full-duplex WebSocket endpoint supporting JSON control commands, 32-byte TKIN v1 (<IBBHIiihBB6BH, magic 0x4E494B54) zero-alloc binary input frames, Ctrl+F12 emergency_stopped broadcast events, atomic single-agent takeover (Close 4001), CSWSH Origin protection, and 32-byte TKRF (<IBBHIHHQii) binary frame streaming.",
         "responses": {
           "101": { "description": "Switching Protocols to full-duplex WebSocket" },
           "400": { "description": "Query token forbidden or missing WebSocket upgrade header" },
@@ -402,10 +576,27 @@ public static class SwaggerDocHelper
         }
       }
     },
+    "/api/vision/cursor": {
+      "get": {
+        "summary": "Get Real-Time Mouse Cursor State (Tool #26)",
+        "description": "Returns live cursor screen position, visibility, suppression, cursor shape, hotspot, ClipCursor bounds, mode (ui/fps_relative/hidden), and projected coordinates in window, client, screen, image, normalized, or vlm1000 space.",
+        "parameters": [
+          { "name": "app", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "pid", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "display", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "coordinate_space", "in": "query", "required": false, "schema": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] } }
+        ],
+        "responses": {
+          "200": { "description": "CursorState JSON" },
+          "400": { "description": "Invalid coordinate_space, pid, or conflicting alias" },
+          "404": { "description": "Target application/PID or display not found" }
+        }
+      }
+    },
     "/api/vision/probe": {
       "post": {
         "summary": "Sub-Millisecond UIA-Less Pixel, FNV-1a Region Hash & Centroid Sensor",
-        "description": "Captures a single tight bounding box without PNG/JPEG/Base64 encoding and computes RGB point matches, 64-bit FNV-1a region hashes, color match ratios, and matching-pixel center-of-mass (centroidX, centroidY).",
+        "description": "Captures a single tight bounding box without PNG/JPEG/Base64 encoding and computes RGB point matches, 64-bit FNV-1a region hashes, color match ratios, matching-pixel center-of-mass (centroidX, centroidY), and optional live cursor state.",
         "requestBody": {
           "required": true,
           "content": {
@@ -416,7 +607,10 @@ public static class SwaggerDocHelper
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
                   "display": { "type": "string", "default": "1" },
-                  "coordinate_space": { "type": "string", "enum": ["client", "window", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
+                  "include_cursor": { "type": "boolean", "default": true },
                   "points": {
                     "type": "array",
                     "maxItems": 256,
@@ -434,9 +628,10 @@ public static class SwaggerDocHelper
           }
         },
         "responses": {
-          "200": { "description": "VisionProbeResult with points, regions, fnv1aHash, and centroidX/centroidY" },
+          "200": { "description": "VisionProbeResult with points, regions, fnv1aHash, centroidX/centroidY, and optional cursor" },
           "400": { "description": "Invalid probe parameters" },
-          "404": { "description": "Target application/PID or display not found" }
+          "404": { "description": "Target application/PID or display not found" },
+          "409": { "description": "Stale image geometry" }
         }
       }
     },
@@ -454,7 +649,9 @@ public static class SwaggerDocHelper
                   "app": { "type": "string" },
                   "pid": { "type": "integer", "minimum": 1 },
                   "display": { "type": "string", "default": "1" },
-                  "coordinate_space": { "type": "string", "enum": ["client", "window", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
                   "points": { "type": "array", "maxItems": 256, "items": { "type": "object" } },
                   "regions": { "type": "array", "maxItems": 32, "items": { "type": "object" } },
                   "poll_hz": { "type": "integer", "minimum": 1, "maximum": 240, "default": 120 },
@@ -471,6 +668,7 @@ public static class SwaggerDocHelper
           "200": { "description": "VisionWaitResult (both match and normal timeout return 200 OK)" },
           "400": { "description": "Invalid wait_for predicate or reaction parameters" },
           "404": { "description": "Target application/PID or display not found" },
+          "409": { "description": "Stale image geometry" },
           "429": { "description": "Maximum concurrent wait_for limit exceeded" }
         }
       }
@@ -575,7 +773,9 @@ public static class SwaggerDocHelper
                   "element_index": { "type": "string" },
                   "x": { "type": "number" },
                   "y": { "type": "number" },
-                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
                   "pages": { "type": "number", "default": 1 },
                   "scroll_method": { "type": "string", "enum": ["auto", "app_post", "stealth", "global", "hardware"], "default": "auto" },
                   "skip_snapshot": { "type": "boolean", "default": false }
@@ -586,7 +786,8 @@ public static class SwaggerDocHelper
         },
         "responses": {
           "200": { "description": "Scroll executed" },
-          "400": { "description": "Invalid scroll parameters" }
+          "400": { "description": "Invalid scroll parameters" },
+          "409": { "description": "Stale image geometry" }
         }
       }
     },
@@ -608,7 +809,9 @@ public static class SwaggerDocHelper
                   "from_y": { "type": "number" },
                   "to_x": { "type": "number" },
                   "to_y": { "type": "number" },
-                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen"] },
+                  "coordinate_space": { "type": "string", "enum": ["window", "client", "screen", "image", "normalized", "vlm1000"] },
+                  "image_width": { "type": "integer", "minimum": 1 },
+                  "image_height": { "type": "integer", "minimum": 1 },
                   "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 80 },
                   "drag_method": { "type": "string", "enum": ["auto", "app_post", "stealth", "global", "hardware"], "default": "auto" },
                   "humanize": { "oneOf": [ { "type": "boolean" }, { "type": "string", "enum": ["none", "subtle", "natural", "fast"] } ] },
@@ -619,7 +822,8 @@ public static class SwaggerDocHelper
           }
         },
         "responses": {
-          "200": { "description": "Drag executed" }
+          "200": { "description": "Drag executed" },
+          "409": { "description": "Stale image geometry" }
         }
       }
     },
@@ -852,7 +1056,7 @@ public static class SwaggerDocHelper
     "/api/windows/manage": {
       "post": {
         "summary": "Manage Application Window by JSON Body PID or App Name",
-        "description": "Concatenation-free JSON body alias performing focus, minimize, maximize, restore, move, or resize on target window using {\"pid\": 12345} (from GET /api/apps items[i].pid) or {\"app\": \"...\"}.",
+        "description": "Concatenation-free JSON body alias performing focus, minimize, maximize, restore, move, or resize on target window using {\"pid\": 12345} or {\"app\": \"...\"}.",
         "requestBody": {
           "required": true,
           "content": {
@@ -886,7 +1090,7 @@ public static class SwaggerDocHelper
         "summary": "Manage Application Window",
         "description": "Perform focus, minimize, maximize, restore, move, or resize on target window.",
         "parameters": [
-          { "name": "app", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Process name or window title" }
+          { "name": "app", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "requestBody": {
           "required": true,
@@ -926,7 +1130,7 @@ public static class SwaggerDocHelper
     "/api/screens/screenshot": {
       "get": {
         "summary": "Multi-Monitor or ROI Screenshot",
-        "description": "Capture the full virtual desktop, a specific display, or an ultra-fast ROI sub-rectangle (x, y, width, height) with zero-Base64 raw streaming.",
+        "description": "Capture the full virtual desktop, a specific display, or an ultra-fast ROI sub-rectangle (x, y, width, height) with zero-Base64 raw streaming and X-Terkirdo-* headers.",
         "parameters": [
           { "name": "display", "in": "query", "required": false, "schema": { "type": "string", "default": "all" } },
           { "name": "raw", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
@@ -936,12 +1140,33 @@ public static class SwaggerDocHelper
           { "name": "height", "in": "query", "required": false, "schema": { "type": "number" } },
           { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["png", "jpg", "jpeg"] } },
           { "name": "max_dimension", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 64 } },
-          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } }
+          { "name": "ensure_fresh_after_focus", "in": "query", "required": false, "schema": { "type": "boolean", "default": false } },
+          { "name": "include_cursor", "in": "query", "required": false, "schema": { "type": "boolean", "default": true } },
+          { "name": "draw_cursor", "in": "query", "required": false, "schema": { "type": "boolean" } },
+          { "name": "capture_backend", "in": "query", "required": false, "schema": { "type": "string", "enum": ["auto", "wgc", "dxgi", "print_window"], "default": "auto" } }
         ],
         "responses": {
-          "200": { "description": "Screen snapshot JSON or raw image/png or image/jpeg binary stream" },
-          "400": { "description": "Invalid ROI or format arguments" },
-          "404": { "description": "Display not found" }
+          "200": {
+            "description": "Screen snapshot JSON or raw image/png or image/jpeg binary stream with X-Terkirdo-* headers",
+            "headers": {
+              "X-Terkirdo-Image-Width": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Image-Height": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Scale-X": { "schema": { "type": "string" } },
+              "X-Terkirdo-Scale-Y": { "schema": { "type": "string" } },
+              "X-Terkirdo-Capture-Width": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Capture-Height": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Coordinate-Space": { "schema": { "type": "string" } },
+              "X-Terkirdo-Capture-Backend": { "schema": { "type": "string" } },
+              "X-Terkirdo-Origin-X": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Origin-Y": { "schema": { "type": "integer" } },
+              "X-Terkirdo-Cursor-X": { "schema": { "type": "string" } },
+              "X-Terkirdo-Cursor-Y": { "schema": { "type": "string" } },
+              "X-Terkirdo-Cursor-Mode": { "schema": { "type": "string" } }
+            }
+          },
+          "400": { "description": "Invalid ROI, format, or capture_backend arguments" },
+          "404": { "description": "Display not found" },
+          "422": { "description": "Unsupported capture_backend" }
         }
       }
     },

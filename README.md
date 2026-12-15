@@ -2,13 +2,13 @@
 
 <div align="center">
 
-### Zero-Dependency .NET 10 C# Windows Desktop & 2D/3D Game Pure Real-Time I/O Engine (v2.1.0)
+### Zero-Dependency .NET 10 C# Windows Desktop & 2D/3D Game Pure Real-Time I/O Engine (v2.3.0)
 
 [![Framework](https://img.shields.io/badge/Framework-.NET%2010.0-purple.svg)](https://dotnet.microsoft.com/)
-[![Version](https://img.shields.io/badge/Version-v2.1.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/Version-v2.3.0-blue.svg)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6.svg)](#)
-[![Tools](https://img.shields.io/badge/Tools-25%20Atomic%20Tools-success.svg)](#-25-tool-pure-real-time-io-suite)
-[![Protocols](https://img.shields.io/badge/Protocols-MCP%20%7C%20REST%20%7C%20WebSocket%20%7C%20TKSM-orange.svg)](#-핵심-아키텍처--v210-주요-필러)
+[![Tools](https://img.shields.io/badge/Tools-26%20Atomic%20Tools-success.svg)](#-26-tool-pure-real-time-io-suite)
+[![Protocols](https://img.shields.io/badge/Protocols-MCP%20%7C%20REST%20%7C%20WebSocket%20(TKRF%2FTKIN)%20%7C%20TKSM-orange.svg)](#-핵심-아키텍처--v22--v23-주요-필러)
 
 </div>
 
@@ -16,55 +16,59 @@
 
 ## 📖 프로젝트 개요
 
-**TerkirdoComputer**는 AI 에이전트, Python 비전 루프(OpenCV / NumPy / PyTorch), 또는 C# 클라이언트가 **Windows 데스크톱 애플리케이션과 2D/3D 게임(DirectX / Unity / Unreal / RawInput)**을 저지연으로 관측하고 정밀 제어할 수 있도록 설계된 **순수 C# .NET 10 기반 단일 실행 바이너리(`terkirdocomputer.exe`) CUA(Computer Use Agent) 엔진 (`v2.1.0`, 25-Tool Suite)**입니다.
+**TerkirdoComputer**는 AI 에이전트, VLM 컴퓨터 유즈 정책, Python 비전 루프(OpenCV / NumPy / PyTorch), 또는 C# 클라이언트가 **Windows 데스크톱 애플리케이션, 가려진 GPU 백그라운드 창, 그리고 2D/3D 게임(DirectX / Unity / Unreal / RawInput)**을 저지연으로 관측하고 정밀 제어할 수 있도록 설계된 **순수 C# .NET 10 기반 단일 실행 바이너리(`terkirdocomputer.exe`) CUA(Computer Use Agent) 엔진 (`v2.3.0`, 26-Tool Pure Real-Time I/O Engine Suite)**입니다.
 
-Node.js나 외부 PowerShell 프로세스 스폰 없이 **FlaUI.UIA3**, **Win32 P/Invoke**, **DirectX 11 DXGI 1.2 GPU Desktop Duplication(3-Slot POH Frame Ring + GDI 자동 폴백)**을 단일 인프로세스로 통합하여, **MCP Stdio**, **Hot-Plug Skill + REST API (Swagger UI + `/discover` + RFC 7807 Zero-500 경계)**, **Full-Duplex WebSocket (`/ws/control`)**, **Zero-Copy 공유 메모리(`TKSM`)**, 그리고 **단독 CLI**를 모두 지원합니다.
+Node.js나 외부 PowerShell 프로세스 스폰 없이 **FlaUI.UIA3**, **Win32 P/Invoke**, **Zero-NuGet COM WinRT `Windows.Graphics.Capture`(WGC)**, **DirectX 11 DXGI 1.2 GPU Desktop Duplication(3-Slot POH Frame Ring + GDI 자동 폴백)**을 단일 인프로세스로 통합하여, **MCP Stdio**, **Hot-Plug Skill + REST API (Swagger UI + `/discover` + RFC 7807 Zero-500 경계)**, **Full-Duplex WebSocket (`/ws/control` `TKRF` 프레임 + `TKIN` 바이너리 입력)**, **Zero-Copy 공유 메모리(`TKSM`)**, 그리고 **단독 CLI(`daemon status|stop|restart`, `cursor-state` 포함)**를 모두 지원합니다.
 
-> **Pure Real-Time I/O 철학**: `TerkirdoComputer`는 초고속 **픽셀/프레임 출력 + 선언적 타임슬라이스/생체모방 하드웨어 입력 + 저수준 신호 반사(Signal Reflex)**에 집중합니다. OCR·템플릿 매칭·YOLO 등 고수준 인식 로직은 호출자(Python/C#/LLM)가 공유 메모리(`TKSM`)나 WebSocket 바이너리 스트림(`TKRF`) 위에서 자유롭게 실행할 수 있습니다.
-
----
-
-## ⚡ 핵심 아키텍처 & v2.1.0 주요 필러
-
-### 1. Zero-Bitmap POH DXGI 프레임 링 (`DxgiFrameRing.cs` · `DxgiCapture.cs`)
-- **3-슬롯 지연 할당 POH 상주 링 + 임시 오버플로**: `.NET` Pinned Object Heap(`POH`) 기반 고정 버퍼와 힙 할당 `0 B`의 `ref struct DxgiFrameLease`로 LOH 파편화 및 매 틱 `System.Drawing.Bitmap`(`HBITMAP`) 생성·복사 오버헤드를 제거합니다.
-- **1-패스 AVX2 알파 정규화 리드백 & `FrameGeneration` 단락 평가**: `Vector256<byte>` 단일 패스 리드백으로 스테이징 메모리 버스 트래픽을 `-50%` 절감하고, 단조 증가 `FrameGeneration` 및 모니터별 실표면 `SurfaceFrameGeneration` 단락 평가(Static-Frame Short-Circuiting)로 정적 화면의 불필요한 복사·해시 연산을 완전히 생략합니다.
-
-### 2. Tool #25 선언적 타임슬라이스 매트릭스 (`execute_timeslices` · `POST /api/actions/timeslices` · CLI `timeslices` · WS `op: "execute_timeslices"`)
-- **QPC 에포크 스케줄링 & `Set-Diff` 홀드 연속성 (`TimesliceEngine.cs`)**: `8..1000ms` 고정/가변 주기 슬라이스 배열에 대해 집합 차연산(`release = active - desired`, `press = desired - active`)을 수행하고 단일 `SendInput` 원자적 스트림으로 주입하여 이동키·마우스 버튼(`lmb`/`rmb`/`mmb`, 방향키와 완전 분리, `0xA0..0xA5` 좌/우 수식키 지원) 유지 중 시점 회전·단발 `tap`·휠 입력 시 끊김을 제거합니다.
-- **무오차 `SplitEvenly` 3D 카메라 회전 & 무블로킹 `handoff_grace_ms`**: 배치 전체 상대 회전량(`total_delta_x`, `total_delta_y`)을 누적 반올림 오차 `0`으로 균등 분배하며, 배치 완료 즉시 `ActionLock`을 반환하면서 `handoff_grace_ms`(`0..2000ms`, `handoff_release_keys` 지원) 동안 홀드를 유지해 다음 추론 배치로 `0` `KEYUP`/`KEYDOWN` 무손실 승계합니다(일반 입력 도구 진입 시 자동 회수).
-
-### 3. PID 인지형 `FocusInterlock` & `ensure_fresh_after_focus` (`FocusInterlock.cs` · `ScreenCapture.cs`)
-- **4-Case PID 인지형 포커스 인터락**: 하드웨어 실행 중 외부 창으로 포커스가 이탈하면 `focus_policy`(`abort` | `pause_and_resume` | `ignore`)에 따라 홀드 안전 해제·일시정지(`16ms` 폴링)·복귀 재주입을 수행하며, `allow_same_pid: true`(기본값)로 동일 프로세스 내 모달/팝업 대화상자 전환 오탐을 방지합니다.
-- **포커스 직후 실표면 신선 프레임 펌프 (`ensure_fresh_after_focus`)**: 창 포커스 전환 직후 대상 모니터의 `SurfaceFrameGeneration`(`LastPresentTime > 0`) 전진을 능동 펌핑하여 전환 이전의 스테일 프레임 캡처를 방지합니다(`execute_timeslices`, `manage_window`, `get_app_state`, `probe_screen`, `capture_screen` 지원).
-
-### 4. 물리 `Ctrl+F12` 비상 브레이크 (`PanicBrake.cs`)
-- **Zero-Theft 하드웨어 패닉 브레이크**: `RegisterHotKey` 전역 단축키 독점 없이 활성 실행 및 홀드 유지 구간에서만 `GetAsyncKeyState` 최상위 비트(`0x8000`)로 물리 `Ctrl+F12` 입력을 감지합니다(유휴 시 IDE/앱 단축키 간섭 `0%`).
-- **합성 자가 발동 차단 & 즉시 해제**: 모든 키 주입 경로에서 `EnsureNotReservedPanicChord`로 합성 `Ctrl+F12` 조합을 사전 차단(`400 reserved-chord`)하며, 물리 브레이크 발동 시 2단계 `ActiveInputTracker.ReleaseAll()` 긴급 해제 및 모든 활성 `/ws/control` 세션에 `emergency_stopped` 이벤트를 브로드캐스트합니다.
-
-### 5. 정형화된 PID 탐색 & Zero-500 RFC 7807 REST 하드닝 (`RestEndpoints.cs` · `ProblemDetails.cs`)
-- **`GET /api/apps` 구조화 `items` & CLI `list-apps [--json]`**: 기존 `apps`/`raw` 하위 호환을 유지하면서 무파싱 정형 메타데이터 배열 `items`(`pid`, `target`, `processName`, `windowTitle`, `hwnd`)를 반환합니다.
-- **문자열 결합 없는 `?pid=` 별칭 라우트 & 전역 RFC 7807 예외 경계**: `GET /api/apps/state?pid=`, `GET /api/apps/screenshot?pid=`, `POST /api/windows/manage`를 제공하여 URL 경로 보간 오조립(`pid:`)을 방지하고, 전역 RFC 7807 `ProblemDetails` 미들웨어로 잘못된 입력·락 타임아웃을 결정론적 `400`/`404`/`408`/`409`로 매핑합니다(미처리 Kestrel `500` `0`건).
-- **PowerShell `$targetPid` 주의사항**: PowerShell의 `$PID`는 현재 `powershell.exe` 호스트 PID를 담는 읽기 전용 자동변수이므로 스크립트에서는 항상 `$targetPid` 등 별도 변수명을 사용해야 합니다.
-
-### 6. 120Hz Signal Reflex, `/ws/control` (`32B TKRF`), `TKSM` (`64B Seqlock`) & 생체모방 `humanize`
-- **120Hz Signal Reflex (`wait_for` · `probe_screen`)**: `ActionLock` 외부에서 `1~240 Hz`(기본 `120 Hz`, 사전 컴파일 무할당 스캔)로 픽셀 RGB/FNV-1a 해시/무게중심을 감시하고 조건 충족 시 인프로세스(`<2ms`)로 `@centroid` 자동 반응(`on_match`)을 수행합니다.
-- **Full-Duplex WebSocket (`WS /ws/control`) & Zero-Copy 공유 메모리 (`manage_shared_frame`)**: 단일 에이전트 원자적 인계(`Close 4001 SessionSuperseded`)와 32B 리틀엔디안 `TKRF` 바이너리 프레임 스트림, 그리고 로컬(`127.0.0.1`) 전용 `<0.05ms` `Local\TerkirdoFrame_<32hex>` 64B `TKSM` Seqlock 더블 버퍼(`owner_pid` 워치독 내장)를 지원합니다.
-- **3단계 입력 전달 & 생체모방 `humanize` (`HumanizedPhysics.cs`)**: `app_post`(포커스 비간섭 백그라운드 제어), `stealth`(~35ms 마이크로 스왑), `hardware`(전경 게임 RawInput/`SendInput` + 60–120Hz QPC `follow_trajectory`) 및 Flash & Hogan Minimum-Jerk + Cubic Bezier 기반 `humanize`(`none | subtle | natural | fast`)를 제공합니다.
+> **Pure Real-Time I/O 철학**: `TerkirdoComputer`는 초고속 **픽셀/프레임 출력 + 선언적 타임슬라이스/생체모방/32B `TKIN` 하드웨어 입력 + 저수준 신호 반사(Signal Reflex)**에 집중합니다. OCR·템플릿 매칭·YOLO·VLM 그라운딩 등 고수준 인식 로직은 호출자(Python/C#/LLM)가 공유 메모리(`TKSM`), WebSocket 바이너리 스트림(`TKRF`/`TKIN`), 또는 6-좌표계 REST/MCP 위에서 자유롭게 실행할 수 있습니다.
 
 ---
 
-## 🧰 25-Tool Pure Real-Time I/O Suite
+## ⚡ 핵심 아키텍처 & v2.2 / v2.3 주요 필러
+
+### 1. [v2.3] 32바이트 리틀엔디안 `"TKIN"` 바이너리 WebSocket 입력 & `Utf8JsonReader` 제로카피 (`TkinProtocol.cs` · `WebSocketControlHub.cs`)
+- **0 B/frame 정상 상태 무할당 입력 (`struct.pack("<IBBHIiihBB6BH", ...)`)**: `/ws/control` opcode `0x2`로 32바이트 `TKIN`(`Magic=0x4E494B54`, `Version=1`, `Op=0x01..0x08|0xFF`, `Flags`, `TargetPid`, `X`, `Y`, `WheelDelta`, `ButtonMask`, `VkCount`, `VkCodes[0..5]`, `Seq`) 바이너리 패킷을 수신하여 60–240Hz 게임 에이전트의 JSON 직렬화·GC 오버헤드를 제거합니다.
+- **교차 소유권 `Ctrl+F12` 차단 & `tkin_ack`/`tkin_error`**: 모든 `TKIN` 패킷은 `PanicBrake` 예약 코드 검사와 선택적 `FocusInterlock`을 거치며, 텍스트 JSON 경로 역시 `Utf8JsonReader` 제로카피 파싱으로 고속 처리됩니다.
+
+### 2. [v2.3] 인증된 루프백 데몬 수명주기 제어 (`DaemonControlService.cs` · `daemon status|stop|restart`)
+- **CLI 수명주기 명령**: `terkirdocomputer.exe daemon status | stop | restart [--port <n>] [--timeout-ms <ms>] [--force] [--json]` (종료 코드 `0` 정상, `1` 오류, `2` 사용법, `3` 미실행, `4` 인증/3요소 프로세스 신원 불일치). 항상 `127.0.0.1` 루프백만 호출(Anti-SSRF)하며 `restart` 시 토큰을 argv가 아닌 `TERKIRDO_TOKEN` 환경변수로 안전하게 전파합니다.
+- **루프백 전용 Bearer 인증 HTTP API**: `GET /api/daemon/status` 및 `POST /api/daemon/stop` (`instanceId` 검증, `202 Accepted`, WS 드레인 -> 홀드 해제 -> 공유 프레임 종료 -> Kestrel 종료 순서, 비루프백 `403`, 불일치 `409`, 드레인 중 `503`).
+
+### 3. [v2.3] `Core/BuildInfo.cs` 단일 버전 SSOT & `UnifiedToolRegistry` 모듈 분해 (`Mcp/`)
+- `Core/BuildInfo.cs`(`Version = "2.3.0"`, `ToolCount = 26`, `SuiteLabel = "26-Tool Pure Real-Time I/O Engine Suite"`)를 단일 진실 공급원으로 두고 CLI·MCP·OpenAPI·REST 버전 드리프트를 원천 제거합니다.
+- `Mcp/UnifiedToolRegistry.cs`와 도메인별 분할 핸들러로 26개 도구의 스키마·디스패치 계약을 모듈화하여 유지보수성과 검증성을 높였습니다.
+
+### 4. [v2.2] Tool #26 `get_cursor_state`, `include_cursor` & Copy-On-Overlay `draw_cursor` (`CursorService.cs`)
+- **전용 무잠금 커서 조회**: `get_cursor_state` (`GET /api/vision/cursor`, CLI `cursor-state`, WS `op: "get_cursor_state"`)로 OS 커서 좌표, `mode`(`ui` | `locked3d` | `hidden`), `shape`(`arrow`, `ibeam`, `hand` 등)를 `ActionLock` 대기 없이 6개 좌표계로 즉시 조회합니다.
+- **기본 메타데이터 & 선택적 커서 오버레이**: `get_app_state`, `capture_screen`, `probe_screen`은 기본으로 커서 메타데이터(`include_cursor: true`)를 포함하며, `draw_cursor: true`(`OcuConfig` `image.drawCursor`, 기본 `false`) 지정 시 DXGI/TKSM 원본 버퍼를 오염시키지 않는 Copy-On-Overlay 방식으로 스크린샷에 커서 레티클을 합성합니다.
+
+### 5. [v2.2] 6-좌표계(`coordinate_space`) & `X-Terkirdo-*` 스크린샷 지오메트리 헤더 (`CoordinateTransform.cs`)
+- **`window | client | screen | image | normalized | vlm1000`**: VLM 표준 `[0..1000]`(`vlm1000`), `[0.0..1.0]`(`normalized`), 다운스케일된 이미지 픽셀(`image` + `image_width`/`image_height` 오버라이드)을 모든 입력·비전·커서 도구에서 네이티브 지원합니다.
+- **권위 있는 `X-Terkirdo-*` HTTP 헤더 & RFC 7807 좌표 검증**: 스크린샷 응답마다 `X-Terkirdo-Image-Width/Height`, `X-Terkirdo-Scale-X/Y`, `X-Terkirdo-Capture-Width/Height`, `X-Terkirdo-Coordinate-Space`, `X-Terkirdo-Capture-Backend`, `X-Terkirdo-Origin-X/Y`, `X-Terkirdo-Cursor-X/Y/Mode`를 방출하고, 범위 초과(`400 coordinate-out-of-range`)·지오메트리 누락(`400 image-geometry-missing`)·창 이동/리사이즈 드리프트(`409 stale-image-geometry`)를 결정론적으로 차단합니다.
+
+### 6. [v2.2] Zero-NuGet COM `WgcCapture` 가려진 GPU 창 캡처 & `capture_backend` (`WgcCapture.cs`)
+- **`capture_backend: auto | wgc | dxgi | print_window`** (`OcuConfig` `capture.backend`):
+  - `auto` 모드: 비가림 창은 `dxgi -> wgc -> print_window -> gdi`, 다른 창에 가려진 DirectX/Electron/CEF GPU 창은 `wgc -> print_window -> dxgi -> gdi`로 자동 라우팅하여 포커스를 뺏지 않고 선명하게 캡처합니다.
+  - 명시적 백엔드 지정 시 Fail-Closed(`422 unsupported-capture-backend`, `409 window-minimized`, `400 invalid-capture-backend`)를 보장합니다.
+
+### 7. [v2.0–v2.1] Zero-Bitmap POH DXGI 링, 선언적 타임슬라이스, `FocusInterlock`, `Ctrl+F12` `PanicBrake` & 120Hz `wait_for`
+- **Zero-Bitmap POH DXGI 프레임 링 (`DxgiFrameRing.cs` · `DxgiCapture.cs`)**: 3-슬롯 POH 링 + 1-패스 AVX2 알파 정규화 + `FrameGeneration` 단락 평가.
+- **선언적 타임슬라이스 (`execute_timeslices` · `TimesliceEngine.cs`)**: QPC 에포크 스케줄링, `Set-Diff` 홀드 연속성, 무오차 `SplitEvenly` 3D 회전, 무블로킹 `handoff_grace_ms`, PID 인지형 `FocusInterlock`, Zero-Theft 물리 `Ctrl+F12` `PanicBrake`.
+- **120Hz Signal Reflex (`wait_for`), `32B TKRF` WS 스트림, `64B TKSM` 공유 메모리 & `humanize`**: `ActionLock` 외부 `120Hz` 신호 감시 + `<2ms` `@centroid` 반응, `<0.05ms` 공유 메모리, Minimum-Jerk + Bezier 생체모방 입력.
+
+---
+
+## 🧰 26-Tool Pure Real-Time I/O Suite
 
 | 카테고리 (개수) | 도구명 | 주요 역할 |
 | :--- | :--- | :--- |
-| **관측·캔버스·비전 프로브 & 120Hz 반사 (5)** | `list_apps`, `get_app_state`, `query`, `probe_screen`, `wait_for` | 실행 중 창 정형 열거(`items`), 순수 게임 캔버스(`client_only`) 및 UIA 트리 조회, `<1ms` RGB/FNV-1a/무게중심 프로브, `120Hz` 신호 대기 및 `<2ms` `@centroid` 자동 반응 |
+| **관측·커서·캔버스·비전 프로브 & 120Hz 반사 (6)** | `list_apps`, `get_app_state`, `get_cursor_state`, `query`, `probe_screen`, `wait_for` | 실행 중 창 정형 열거(`items`), 순수 게임 캔버스(`client_only`) + `capture_backend`(WGC/DXGI) + `draw_cursor`, **Tool #26 `get_cursor_state`**(무잠금 커서 좌표/모드/형태), UIA 트리 조회, `<1ms` RGB/FNV-1a/무게중심 프로브, `120Hz` 신호 대기 및 `<2ms` `@centroid` 자동 반응 |
 | **Zero-Copy 공유 메모리 링 (1)** | `manage_shared_frame` | `Local\TerkirdoFrame_*` 64B `TKSM` Seqlock 더블 버퍼 시작/중지/상태 조회 (`owner_pid` 워치독 및 `FrameGeneration` 단락 평가) |
 | **선언적 타임슬라이스·콤보 & 안전 제어 (3)** | `execute_timeslices`, `batch_actions`, `release_inputs` | QPC 스케줄링 다중 입력 타임슬라이스(`Set-Diff`, `SplitEvenly`, `handoff_grace_ms`, `FocusInterlock`, `Ctrl+F12` `PanicBrake`), 최대 200스텝 배치 매크로, 모든 홀드 긴급 해제 |
-| **포인터·궤적·3D 카메라·키보드 & `humanize` (10)** | `click`, `move_mouse`, `follow_trajectory`, `drag`, `scroll`, `type_text`, `press_key`, `set_value`, `select_text`, `perform_secondary_action` | `client`/`window`/`screen` 좌표계, 엄격한 `pid` 격리, `humanize` 생체역학 궤적, 60–120Hz QPC 웨이포인트, RawInput 3D 카메라 회전, 단일 `KEYEVENTF_UNICODE` 타이핑 및 UIA 값 주입 |
+| **포인터·궤적·3D 카메라·키보드 & `humanize` (10)** | `click`, `move_mouse`, `follow_trajectory`, `drag`, `scroll`, `type_text`, `press_key`, `set_value`, `select_text`, `perform_secondary_action` | 6-좌표계(`window`/`client`/`screen`/`image`/`normalized`/`vlm1000`), 엄격한 `pid` 격리, `humanize` 생체역학 궤적, 60–120Hz QPC 웨이포인트, RawInput 3D 카메라 회전, 단일 `KEYEVENTF_UNICODE` 타이핑 및 UIA 값 주입 |
 | **OS 클립보드 (2)** | `get_clipboard`, `set_clipboard` | UTF-16 텍스트 및 PNG 이미지 원자적 읽기/쓰기 (`paste: true` 즉시 붙여넣기 지원) |
 | **창 관리 (1)** | `manage_window` | `focus`, `minimize`, `maximize`, `restore`, `move`, `resize` 6대 원자적 창 제어 (`150ms` PID-HWND 캐시 및 `ensure_fresh_after_focus`) |
-| **멀티모니터 & ROI 캡처 (1)** | `capture_screen` | DXGI 1.2 POH 링 GPU 캡처 + GDI 폴백, `<3~5ms` ROI 부분 영역 캡처, `ensure_fresh_after_focus`, 무손실/저지연 바이너리 스트리밍 |
+| **멀티모니터 & ROI 캡처 (1)** | `capture_screen` | DXGI 1.2 POH 링 + Zero-NuGet WGC + GDI 폴백, `<3~5ms` ROI 부분 영역 캡처, `capture_backend`, `include_cursor`/`draw_cursor`, `ensure_fresh_after_focus` |
 | **프로세스 수명주기 (2)** | `launch_app`, `close_app` | 따옴표 안전 고속 실행(Win11 MSIX 실행 앨리어스 자식 핸드오프) 및 `WM_CLOSE` 정상 종료(+ 강제 종료 폴백) |
 
 ---
@@ -97,112 +101,44 @@ dotnet publish TerkirdoComputer.csproj -c Release -o publish
 .\terkirdocomputer.exe install-opencode-mcp
 ```
 
-수동 JSON 설정이 필요한 클라이언트(Cursor, Windsurf, Claude Desktop 등)는 아래와 같이 등록합니다:
-```json
-{
-  "mcpServers": {
-    "terkirdo-computer": {
-      "command": "C:\\path\\to\\terkirdocomputer.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
 ---
 
 ### [트랙 2] Hot-Plug 스킬 + REST API & WebSocket 데몬
-에이전트 설정 재부팅 없이 데몬을 띄워 REST API, WebSocket(`/ws/control`), Swagger UI를 즉시 사용할 수 있습니다.
-
 ```powershell
-# 1. 로컬 데몬 기동 (기본 포트 5005, Swagger UI: http://127.0.0.1:5005/swagger)
+# 1. 로컬 데몬 기동 및 수명주기 제어 (Swagger UI: http://127.0.0.1:5005/swagger)
 .\terkirdocomputer.exe serve --port 5005
-
-# (선택) 원격 에이전트/Docker/WSL 접속 허용 시
-.\terkirdocomputer.exe serve --port 7836 --allow-remote --token my-secret-token
+.\terkirdocomputer.exe daemon status --json
+.\terkirdocomputer.exe daemon restart --timeout-ms 5000
+.\terkirdocomputer.exe daemon stop --timeout-ms 5000
 
 # 2. 에이전트 스킬 디렉터리에 SKILL.md 배포
 .\terkirdocomputer.exe install-skill
-```
-
-#### 탐색(Discovery) 및 호출 예시 (`?pid=` 무결합 라우트 & `timeslices`)
-데몬 기동 시 `~/.terkirdo/serve.url`, `~/.terkirdo/serve.port`, `~/.terkirdo/serve.token` 파일이 생성되며, `GET /discover` 엔드포인트를 통해 활성 URL을 조회할 수 있습니다.
-
-> **PowerShell 변수 주의**: PowerShell에서 `$PID`는 현재 셸 프로세스 ID를 담는 읽기 전용 상수 자동변수이므로, 대상 앱 PID를 저장할 때는 반드시 `$targetPid`(또는 `$gamePid`)를 사용하세요.
-
-```bash
-TOKEN=$(cat ~/.terkirdo/serve.token)
-BASE_URL=$(curl -s http://127.0.0.1:5005/discover | grep -o '"activeUrl":"[^"]*' | cut -d'"' -f4)
-
-# 1. 실행 중인 앱 목록 조회 (구조화된 items[].pid, target, processName, windowTitle, hwnd 포함)
-curl -s -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/apps"
-
-# 2. 문자열 결합 없는 ?pid= 쿼리 라우트로 순수 클라이언트 캔버스 스냅샷 & 스크린샷 조회
-curl -s -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/apps/state?pid=12345&client_only=true&include_ax=false"
-curl -s -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/apps/screenshot?pid=12345&client_only=true&format=jpg" -o frame.jpg
-
-# 3. JSON 바디 기반 창 포커스 전환 + 포커스 직후 신선 프레임 보장
-curl -s -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" \
-  "$BASE_URL/api/windows/manage" \
-  -d '{"pid": 12345, "action": "focus", "ensure_fresh_after_focus": true}'
-
-# 4. 선언적 타임슬라이스 실행 (W+LShift 홀드 유지 + 3D 카메라 회전 SplitEvenly + 단발 Space 탭 + 100ms 핸드오프)
-curl -s -X POST -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" \
-  "$BASE_URL/api/actions/timeslices" \
-  -d '{
-    "pid": 12345,
-    "slice_ms": 33.3333,
-    "total_delta_x": 180,
-    "total_delta_y": -12,
-    "focus_policy": "abort",
-    "allow_same_pid": true,
-    "handoff_grace_ms": 100,
-    "slices": [
-      {"hold": ["w", "lshift"]},
-      {"hold": ["w", "lshift"], "tap": ["space"]},
-      {"hold": ["w", "lshift"]}
-    ]
-  }'
 ```
 
 ---
 
 ### [트랙 3] 단독 CLI 실행
 ```powershell
-# 환경 진단 (DPI 인식, 권한, DXGI 지원 여부)
+# 환경 진단 및 영구 설정 관리 (image.drawCursor, capture.backend, input.humanize 등)
 .\terkirdocomputer.exe doctor --json
-
-# 영구 설정 관리 (input.humanize, vision.waitPollHz 등)
 .\terkirdocomputer.exe config list
 
-# 구조화된 JSON 앱 목록 조회 및 클라이언트 캔버스 스냅샷 ($PID 대신 $targetPid 사용)
+# 구조화된 JSON 앱 목록, 커서 상태, WGC 가려진 창 스냅샷 ($PID 대신 $targetPid 사용)
 .\terkirdocomputer.exe list-apps --json
 $targetPid = 12345
-.\terkirdocomputer.exe snapshot "pid:$targetPid" --client-only
+.\terkirdocomputer.exe cursor-state --pid $targetPid --coordinate-space vlm1000
+.\terkirdocomputer.exe snapshot --pid $targetPid --client-only --capture-backend wgc --draw-cursor
 
-# 선언적 타임슬라이스 실행 (Set-Diff 연속 홀드 + FocusInterlock + Ctrl+F12 PanicBrake)
+# 데몬 상태 확인 / 재시작 / 중지
+.\terkirdocomputer.exe daemon status --json
+.\terkirdocomputer.exe daemon stop --timeout-ms 5000
+
+# 선언적 타임슬라이스 실행 및 긴급 해제
 .\terkirdocomputer.exe timeslices --pid $targetPid --slice-ms 33.33 `
   --total-delta-x 120 --focus-policy abort --handoff-grace-ms 100 `
   --slices '[{"hold":["w"]},{"hold":["w"],"tap":["e"]}]'
-
-# 120Hz 픽셀/영역 신호 대기 후 @centroid 자동 클릭
-.\terkirdocomputer.exe wait-for --pid $targetPid --coordinate-space client --poll-hz 120 `
-  --regions '[{"label":"orb","x":0,"y":0,"width":320,"height":180,"target_hex":"#FF3355","min_match_count":20}]' `
-  --on-match '{"type":"click","target":"@centroid:orb","click_method":"hardware"}'
-
-# 모든 홀드 입력 긴급 해제
 .\terkirdocomputer.exe release-inputs
 ```
-
----
-
-## 🛡️ 보안 및 안전 설계
-- **기본 루프백 격리 (`127.0.0.1`)**: 명시적으로 `--allow-remote`를 지정하지 않는 한 외부 네트워크 접근을 차단합니다.
-- **Host 헤더 및 Origin 검증**: 비루프백 Host 헤더(DNS Rebinding) 및 `/ws/control`의 비인가/`null` Origin 요청(CSWSH)을 `403 Forbidden`으로 차단합니다.
-- **256비트 암호학적 Bearer 토큰**: `Authorization: Bearer <TOKEN>` 또는 `X-Terkirdo-Token: <TOKEN>` 헤더로만 인증하며, URL 쿼리 문자열(`?token=`) 전달은 보안상 `400 Bad Request`로 거부합니다.
-- **전역 RFC 7807 예외 경계 (Zero-500)**: 모든 클라이언트 인자 오류·잘못된 `pid:` 구문·락 타임아웃·포커스 인터럽트를 자기교정 힌트가 포함된 정형 JSON(`400`/`404`/`408`/`409`)으로 반환합니다.
-- **3계층 총순서 락 & 물리 안전장치**: `ActionLock`(35s 정렬) -> `ReleaseDispatchGate` -> `SyncRoot` 단방향 락 순서, PID 인지형 `FocusInterlock`, 그리고 유휴 단축키 탈취가 없는 물리 `Ctrl+F12` `PanicBrake`로 합성 입력 누수를 원천 차단합니다.
-- **공유 메모리 로컬 한정**: `manage_shared_frame`(`/api/vision/shared-frame/*`)은 `127.0.0.1` 로컬 호출만 허용합니다.
 
 ---
 
@@ -213,28 +149,40 @@ TerkirdoComputer/
 ├── Program.cs                        # 진입점 (UTF-8 스트림 및 CLI 실행)
 ├── TerkirdoComputer.csproj           # .NET 10 단일 파일(ReadyToRun Self-Contained) 프로젝트 정의
 ├── Cli/
-│   ├── CommandLineParser.cs          # CLI 서브커맨드 라우터 (mcp, serve, list-apps --json, timeslices 등)
+│   ├── CommandLineParser.cs          # CLI 라우터 (mcp, serve, daemon, cursor-state, list-apps --json, timeslices 등)
 │   └── Installers.cs                 # MCP 클라이언트 및 SKILL.md 원클릭 인스톨러
 ├── Core/
-│   ├── Models.cs                     # 스냅샷, RunningAppItem, 타임슬라이스, 비전/궤적 도메인 모델
-│   ├── OcuConfig.cs                  # 영구 설정 관리 (~/.terkirdo/config.json)
+│   ├── BuildInfo.cs                  # v2.3.0 단일 버전·도구 수(26)·SuiteLabel SSOT
+│   ├── CoordinateTransform.cs        # 6-좌표계(window|client|screen|image|normalized|vlm1000) 변환 및 지오메트리 검증
+│   ├── Models.cs                     # 스냅샷, CursorState, RunningAppItem, 타임슬라이스, 비전/궤적 도메인 모델
+│   ├── OcuConfig.cs                  # 영구 설정 관리 (~/.terkirdo/config.json; image.drawCursor, capture.backend 포함)
 │   ├── ProblemDetails.cs             # RFC 7807 호환 구조화 오류 응답 모델
 │   └── TextSelectionResolver.cs      # 텍스트 선택 범위 해석기
 ├── Mcp/
-│   ├── McpServer.cs                  # JSON-RPC 2.0 Stdio MCP 서버 (v2.1.0)
+│   ├── McpServer.cs                  # JSON-RPC 2.0 Stdio MCP 서버 (v2.3.0)
 │   ├── ProtocolModels.cs             # MCP 프로토콜 모델
-│   └── ToolHandlers.cs               # 25개 원자적 도구 정의 및 실행 핸들러
+│   ├── ToolSchemaBuilder.cs          # 26개 도구 JSON Schema 생성기
+│   ├── UnifiedToolRegistry.cs        # 26개 도구 모듈형 레지스트리 및 도메인별 핸들러 라우팅
+│   ├── ToolHandlers.cs               # ToolHandlers 진입점 및 호환 파사드
+│   ├── ToolHandlers.Input.cs         # 입력·타임슬라이스·궤적·배치 도메인 핸들러
+│   ├── ToolHandlers.Observation.cs   # 관측·커서·비전 프로브·120Hz 대기·공유 메모리 핸들러
+│   └── ToolHandlers.OsAndUia.cs      # UIA 쿼리·클립보드·창·프로세스 도메인 핸들러
 ├── Rest/
 │   ├── ActionLock.cs                 # SemaphoreSlim 기반 하드웨어 액션 직렬화 잠금 (35s 정렬)
-│   ├── RestEndpoints.cs              # REST (?pid= 별칭 포함) + 전역 RFC 7807 예외 경계 + /ws/control 라우팅
-│   ├── RestServer.cs                 # Kestrel 인프로세스 데몬 및 5005 인도인접 게이트웨이 호스트
-│   ├── SwaggerDocHelper.cs           # OpenAPI 3.0.3 스펙(v2.1.0) 및 Swagger UI 생성기
-│   ├── TokenManager.cs               # 256비트 Bearer 토큰 및 메타데이터 파일 관리
-│   └── WebSocketControlHub.cs        # Full-Duplex WS 제어 + 32B TKRF 스트리머 + emergency_stopped 브로드캐스트
+│   ├── DaemonControlService.cs       # 인증된 루프백 데몬 상태/중지/재시작 수명주기 컨트롤러
+│   ├── RestContracts.cs              # REST 요청/응답 DTO 및 계약 모델
+│   ├── RestEndpoints.cs              # REST 루트 라우터 + Host/Origin·Bearer 인증 미들웨어 + /ws/control
+│   ├── Endpoints/                    # 도메인별 분할 REST 엔드포인트 (AppAndCapture / Action / OsAndDaemon)
+│   ├── RestServer.cs                 # Kestrel 인프로세스 데몬 및 5005 로컬 게이트웨이 호스트
+│   ├── SwaggerDocHelper.cs           # OpenAPI 3.0.3 스펙(v2.3.0) 및 Swagger UI 생성기
+│   ├── TkinProtocol.cs               # 32B 리틀엔디안 TKIN 바이너리 입력 프로토콜 파서/검증기
+│   ├── TokenManager.cs               # 256비트 Bearer 토큰 및 serve.json 3요소 신원 메타데이터 관리
+│   └── WebSocketControlHub.cs        # Full-Duplex WS 제어 + 32B TKRF 스트리머 + 32B TKIN 무할당 입력 + Utf8JsonReader
 ├── Windows/
 │   ├── ActiveInputTracker.cs         # 홀드 소유권(Manual/Timeslice), ReleaseDispatchGate, Post-ActionLock 핸드오프
-│   ├── AutomationService.cs          # FlaUI.UIA3 UI 트리 순회, ListAppItems 정형 열거, 캔버스 스냅샷 서비스
+│   ├── AutomationService.cs          # FlaUI.UIA3 UI 트리 순회, ListAppItems, GetCursorState, 캔버스 스냅샷 서비스
 │   ├── ClipboardService.cs           # UTF-16 텍스트 / PNG 이미지 클립보드 제어
+│   ├── CursorService.cs              # 실시간 OS 커서 위치·형태·모드(ui|locked3d|hidden) 및 Copy-On-Overlay 합성
 │   ├── DxgiCapture.cs                # DirectX 11 DXGI 1.2 GPU 캡처 + 1-패스 AVX2 리드백 + 모니터 토폴로지 캐시
 │   ├── DxgiFrameRing.cs              # 3-슬롯 POH 프레임 링, ref struct DxgiFrameLease & FrameGeneration 단락 평가
 │   ├── FocusInterlock.cs             # 4-Case PID 인지형 포커스 인터락 (abort / pause_and_resume / allow_same_pid)
@@ -245,18 +193,19 @@ TerkirdoComputer/
 │   ├── PanicBrake.cs                 # 물리 Ctrl+F12 비상 브레이크 및 EnsureNotReservedPanicChord 차단기
 │   ├── PrecisionTimer.cs             # 60Hz–120Hz 단조 증가 QPC & 고해상도 커널 대기 정밀 타이머
 │   ├── ProcessManager.cs             # 프로세스 실행(Win11 MSIX 자식 핸드오프) 및 정상/강제 종료 관리
-│   ├── ScreenCapture.cs              # DXGI + GDI 폴백 멀티모니터/ROI 캡처 & SurfaceFrameGeneration 신선도 펌프
+│   ├── ScreenCapture.cs              # DXGI + WGC + PrintWindow + GDI 라우팅 캡처 & SurfaceFrameGeneration 신선도 펌프
 │   ├── ScreenProbe.cs                # <1ms 무할당 사전 컴파일 RGB / FNV-1a 해시 / 무게중심 비전 프로브
 │   ├── SharedFrameStreamService.cs   # 64B TKSM Seqlock 공유 메모리 프레임 스트리머
 │   ├── TimesliceEngine.cs            # QPC 선언적 타임슬라이스 매트릭스, Set-Diff, SplitEvenly 엔진
 │   ├── VisionWaitService.cs          # 120Hz 비차단 무할당 신호 대기 및 <2ms @centroid 반사
+│   ├── WgcCapture.cs                 # Zero-NuGet COM WinRT Windows.Graphics.Capture 가려진 GPU 창 캡처
 │   └── WindowManager.cs              # 150ms PID-HWND 캐시, 엄격한 pid: 파서 및 창 상태/위치/크기 제어
 └── Skills/
     └── terkirdo-computer-use/
-        └── SKILL.md                  # AI 에이전트용 전체 API·프로토콜·방어형 PID 레시피 상세 가이드
+        └── SKILL.md                  # AI 에이전트용 전체 API·프로토콜·방어형 PID·TKIN·데몬 레시피 상세 가이드
 ```
 
 ---
 
 ## 📚 상세 문서
-모든 REST/WebSocket/TKSM 바이너리 스펙, 방어형 PID 조회 및 타임슬라이스 레시피, 전체 CLI 옵션 및 오류 코드는 [Skills/terkirdo-computer-use/SKILL.md](Skills/terkirdo-computer-use/SKILL.md)에서 확인할 수 있습니다.
+모든 REST/WebSocket/TKRF/TKIN/TKSM 바이너리 스펙, 6-좌표계 및 WGC 캡처, 데몬 수명주기, 방어형 PID 조회 및 타임슬라이스 레시피, 전체 CLI 옵션 및 오류 코드는 [Skills/terkirdo-computer-use/SKILL.md](Skills/terkirdo-computer-use/SKILL.md)에서 확인할 수 있습니다.

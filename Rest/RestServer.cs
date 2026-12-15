@@ -1,8 +1,11 @@
 using System.Net;
+using System.Net.WebSockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using TerkirdoComputer.Core;
 using TerkirdoComputer.Windows;
 
 namespace TerkirdoComputer.Rest;
@@ -20,14 +23,17 @@ public static class RestServer
         CancellationToken cancellationToken = default)
     {
         IPAddress bindAddress;
+        string effectiveHost;
         if (allowRemote || host == "0.0.0.0" || host == "*" || host.Equals("any", StringComparison.OrdinalIgnoreCase))
         {
             bindAddress = IPAddress.Any;
             allowRemote = true;
+            effectiveHost = "0.0.0.0";
         }
         else if (IPAddress.TryParse(host, out var parsed))
         {
             bindAddress = parsed;
+            effectiveHost = parsed.ToString();
             if (!IPAddress.IsLoopback(bindAddress))
             {
                 allowRemote = true;
@@ -36,47 +42,178 @@ public static class RestServer
         else
         {
             bindAddress = IPAddress.Loopback;
+            effectiveHost = "127.0.0.1";
         }
 
-        var tokenManager = new TokenManager(overrideToken, port);
-
-        var builder = WebApplication.CreateBuilder();
-
-        builder.Logging.ClearProviders();
-        builder.Logging.AddConsole();
-        builder.Logging.SetMinimumLevel(LogLevel.Warning);
-
-        bool bindDiscoveryPort = false;
-
-        builder.WebHost.ConfigureKestrel(options =>
+        // ADR-V23-2: Acquire per-port named mutex BEFORE preparing/persisting any metadata so a colliding
+        // launch never clobbers the live daemon's serve.token / serve.json.
+        if (!TokenManager.TryAcquirePortMutex(port, out var portMutex) || portMutex is null)
         {
-            options.Listen(bindAddress, port);
+            Console.Error.WriteLine($"[TerkirdoComputer Rest] Port {port} is already owned by another active TerkirdoComputer daemon instance.");
+            return 1;
+        }
 
-            // If main port is different from DiscoveryPort, bind DiscoveryPort as handoff gateway if available
-            if (port != DiscoveryPort)
+        var runtimeState = new DaemonRuntimeState();
+        var tokenManager = TokenManager.PrepareTokenOnly(overrideToken, port);
+
+        try
+        {
+            var builder = WebApplication.CreateBuilder();
+
+            builder.Logging.ClearProviders();
+            builder.Logging.AddConsole();
+            builder.Logging.SetMinimumLevel(LogLevel.Warning);
+
+            builder.Services.AddSingleton(runtimeState);
+
+            bool bindDiscoveryPort = false;
+
+            builder.WebHost.ConfigureKestrel(options =>
             {
-                if (IsPortAvailable(bindAddress, DiscoveryPort))
+                options.Listen(bindAddress, port);
+
+                // If main port is different from DiscoveryPort, bind DiscoveryPort as handoff gateway if available
+                if (port != DiscoveryPort)
                 {
+                    if (IsPortAvailable(bindAddress, DiscoveryPort))
+                    {
+                        try
+                        {
+                            options.Listen(bindAddress, DiscoveryPort);
+                            bindDiscoveryPort = true;
+                        }
+                        catch
+                        {
+                            bindDiscoveryPort = false;
+                        }
+                    }
+                }
+            });
+
+            var app = builder.Build();
+
+            var handles = RestEndpoints.MapEndpointsCore(
+                app,
+                automationService,
+                tokenManager,
+                port,
+                allowRemote,
+                runtimeState,
+                registerDefaultStoppingHook: false);
+
+            int teardownExecuted = 0;
+            int teardownOwnerThreadId = 0;
+            using var teardownCompleted = new ManualResetEventSlim(false);
+
+            void ExecuteOrderedTeardown()
+            {
+                if (Interlocked.Exchange(ref teardownExecuted, 1) != 0)
+                {
+                    if (Environment.CurrentManagedThreadId != Volatile.Read(ref teardownOwnerThreadId))
+                    {
+                        try { teardownCompleted.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                    }
+                    return;
+                }
+
+                Volatile.Write(ref teardownOwnerThreadId, Environment.CurrentManagedThreadId);
+                try
+                {
+                    try { _ = runtimeState.MarkDraining(); } catch { }
+                    try { runtimeState.MarkStopping(); } catch { }
+                    try { _ = ActiveInputTracker.ReleaseAll(); } catch { }
+
                     try
                     {
-                        options.Listen(bindAddress, DiscoveryPort);
-                        bindDiscoveryPort = true;
+                        using var wsCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        handles.WebSocketHub
+                            .ShutdownAllSessionsAsync(WebSocketCloseStatus.EndpointUnavailable, "Daemon shutting down", wsCts.Token)
+                            .GetAwaiter()
+                            .GetResult();
                     }
                     catch
                     {
-                        bindDiscoveryPort = false;
+                        // Best-effort WS shutdown during teardown
                     }
+
+                    try { _ = SharedFrameStreamService.StopSync(); } catch { }
+                    try { WgcCapture.DisposeAllSessions(); } catch { }
+                    try { DxgiCapture.DisposeAllSessions(); } catch { }
+                    try { _ = tokenManager.CleanupMetadataIfOwner(runtimeState.InstanceId); } catch { }
+                    try { runtimeState.MarkStopped(); } catch { }
+                }
+                finally
+                {
+                    teardownCompleted.Set();
                 }
             }
-        });
 
-        var app = builder.Build();
+            app.Lifetime.ApplicationStopping.Register(ExecuteOrderedTeardown);
 
-        RestEndpoints.MapEndpoints(app, automationService, tokenManager, port, allowRemote);
+            try
+            {
+                await app.StartAsync(cancellationToken);
 
+                // Post-bind only: mark running and persist serve.token / serve.port / serve.url / serve.json
+                runtimeState.MarkRunning(port, effectiveHost, allowRemote);
+                tokenManager.PersistPostBindMetadata(port, effectiveHost, allowRemote, runtimeState.InstanceId);
+
+                PrintStartupBanner(port, allowRemote, bindDiscoveryPort, tokenManager, runtimeState);
+
+                await app.WaitForShutdownAsync(cancellationToken);
+                ExecuteOrderedTeardown();
+                return 0;
+            }
+            catch (OperationCanceledException)
+            {
+                ExecuteOrderedTeardown();
+                Console.WriteLine("[TerkirdoComputer Rest] Daemon stopped gracefully.");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                ExecuteOrderedTeardown();
+                Console.Error.WriteLine($"[TerkirdoComputer Rest] Fatal daemon error: {ex.Message}");
+                return 1;
+            }
+            finally
+            {
+                try
+                {
+                    await app.DisposeAsync();
+                }
+                catch
+                {
+                    // Ignore dispose errors on shutdown
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                portMutex.ReleaseMutex();
+            }
+            catch
+            {
+                // Ignore if mutex was already released or not owned on this thread
+            }
+
+            portMutex.Dispose();
+        }
+    }
+
+    private static void PrintStartupBanner(
+        int port,
+        bool allowRemote,
+        bool bindDiscoveryPort,
+        TokenManager tokenManager,
+        DaemonRuntimeState runtimeState)
+    {
         string hostDisplay = allowRemote ? "0.0.0.0 (Remote Access Allowed)" : "127.0.0.1 (Loopback Only)";
         Console.WriteLine("==================================================================");
-        Console.WriteLine("🚀 TerkirdoComputer v2.1.0 Pure Real-Time I/O Daemon Started");
+        Console.WriteLine($"🚀 TerkirdoComputer v{BuildInfo.Version} Pure Real-Time I/O Daemon Started");
+        Console.WriteLine($"  - Instance ID:    {runtimeState.InstanceId}");
         Console.WriteLine($"  - Bind Mode:      {hostDisplay}");
         Console.WriteLine($"  - Local CUA URL:  http://127.0.0.1:{port}");
         Console.WriteLine($"  - Full-Duplex WS: ws://127.0.0.1:{port}/ws/control");
@@ -111,23 +248,6 @@ public static class RestServer
         Console.WriteLine("💡 Tip: AI agents can discover active port via ~/.terkirdo/serve.url or GET /discover");
         Console.WriteLine("   Authenticate using 'Authorization: Bearer <token>' or 'X-Terkirdo-Token: <token>'.");
         Console.WriteLine();
-
-        try
-        {
-            await app.StartAsync(cancellationToken);
-            await app.WaitForShutdownAsync(cancellationToken);
-            return 0;
-        }
-        catch (OperationCanceledException)
-        {
-            Console.WriteLine("[TerkirdoComputer Rest] Daemon stopped gracefully.");
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"[TerkirdoComputer Rest] Fatal daemon error: {ex.Message}");
-            return 1;
-        }
     }
 
     public static bool IsPortAvailable(IPAddress address, int port)

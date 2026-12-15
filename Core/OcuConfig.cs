@@ -28,6 +28,9 @@ public sealed class ImageCaptureConfig
     [JsonPropertyName("captureTimeout")]
     public double CaptureTimeout { get; set; } = 2.0;
 
+    [JsonPropertyName("drawCursor")]
+    public bool DrawCursor { get; set; }
+
     public string MimeType => Format.ToLowerInvariant() switch
     {
         "jpg" or "jpeg" => "image/jpeg",
@@ -54,6 +57,8 @@ public static class OcuConfig
         "image.scaleDownAfterMaxSize",
         "image.discardBelowPixelCount",
         "image.captureTimeout",
+        "image.drawCursor",
+        "capture.backend",
         "input.humanize",
         "input.humanizeSeed",
         "vision.waitPollHz",
@@ -84,9 +89,18 @@ public static class OcuConfig
             MaxDimension = values.TryGetValue("image.maxDimension", out var md) && md is int iMd ? iMd : null,
             ScaleDownAfterMaxSize = values.TryGetValue("image.scaleDownAfterMaxSize", out var sd) && sd is bool bSd && bSd,
             DiscardBelowPixelCount = values.TryGetValue("image.discardBelowPixelCount", out var db) && db is int iDb ? iDb : 0,
-            CaptureTimeout = values.TryGetValue("image.captureTimeout", out var ct) && ct is double dCt ? dCt : 2.0
+            CaptureTimeout = values.TryGetValue("image.captureTimeout", out var ct) && ct is double dCt ? dCt : 2.0,
+            DrawCursor = values.TryGetValue("image.drawCursor", out var dc) && dc is bool bDc && bDc
         };
         return cfg;
+    }
+
+    public static string LoadCaptureBackend()
+    {
+        var values = GetEffectiveValues();
+        return values.TryGetValue("capture.backend", out var cb) && cb is string sCb && !string.IsNullOrWhiteSpace(sCb)
+            ? sCb
+            : "auto";
     }
 
     public static Dictionary<string, object?> GetEffectiveValues()
@@ -100,6 +114,8 @@ public static class OcuConfig
             ["image.scaleDownAfterMaxSize"] = false,
             ["image.discardBelowPixelCount"] = 0,
             ["image.captureTimeout"] = 2.0,
+            ["image.drawCursor"] = false,
+            ["capture.backend"] = "auto",
             ["input.humanize"] = "none",
             ["input.humanizeSeed"] = null,
             ["vision.waitPollHz"] = 120,
@@ -148,6 +164,18 @@ public static class OcuConfig
                 if (imgObj["captureTimeout"] != null && TryNormalizePositiveDouble(imgObj["captureTimeout"]!.ToString(), out double ct))
                 {
                     result["image.captureTimeout"] = ct;
+                }
+                if (imgObj["drawCursor"] != null && TryParseBool(imgObj["drawCursor"]!.ToString(), out bool dc))
+                {
+                    result["image.drawCursor"] = dc;
+                }
+            }
+
+            if (fileNode["capture"] is JsonObject capObj)
+            {
+                if (capObj["backend"] != null && TryNormalizeCaptureBackend(capObj["backend"]!.ToString(), out string cb))
+                {
+                    result["capture.backend"] = cb;
                 }
             }
 
@@ -229,6 +257,20 @@ public static class OcuConfig
         if (!string.IsNullOrWhiteSpace(envCt) && TryNormalizePositiveDouble(envCt, out double dEnvCt))
         {
             result["image.captureTimeout"] = dEnvCt;
+        }
+
+        string? envDc = Environment.GetEnvironmentVariable("TERKIRDO_IMAGE_DRAW_CURSOR")
+                        ?? Environment.GetEnvironmentVariable("OPEN_COMPUTER_USE_IMAGE_DRAW_CURSOR");
+        if (!string.IsNullOrWhiteSpace(envDc) && TryParseBool(envDc, out bool bEnvDc))
+        {
+            result["image.drawCursor"] = bEnvDc;
+        }
+
+        string? envCb = Environment.GetEnvironmentVariable("TERKIRDO_CAPTURE_BACKEND")
+                        ?? Environment.GetEnvironmentVariable("OPEN_COMPUTER_USE_CAPTURE_BACKEND");
+        if (!string.IsNullOrWhiteSpace(envCb) && TryNormalizeCaptureBackend(envCb, out string sEnvCb))
+        {
+            result["capture.backend"] = sEnvCb;
         }
 
         string? envHum = Environment.GetEnvironmentVariable("TERKIRDO_INPUT_HUMANIZE")
@@ -381,10 +423,14 @@ public static class OcuConfig
     {
         return key switch
         {
-            "virtualDisplay.enabled" or "image.scaleDownAfterMaxSize" =>
+            "virtualDisplay.enabled" or "image.scaleDownAfterMaxSize" or "image.drawCursor" =>
                 TryParseBool(rawValue, out bool b)
                     ? b
                     : throw new ArgumentException($"Config key '{key}' requires a boolean (true or false)."),
+            "capture.backend" =>
+                TryNormalizeCaptureBackend(rawValue, out string cb)
+                    ? cb
+                    : throw new ArgumentException("Config key 'capture.backend' must be one of: auto, wgc, dxgi, print_window."),
             "image.format" =>
                 TryNormalizeFormat(rawValue, out string fmt)
                     ? fmt
@@ -431,6 +477,29 @@ public static class OcuConfig
                     : throw new ArgumentException("Config key 'stream.maxFps' must be an integer between 1 and 120."),
             _ => throw new ArgumentException($"Unknown config key '{key}'.")
         };
+    }
+
+    public static bool TryNormalizeCaptureBackend(string? raw, out string backend)
+    {
+        backend = "auto";
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "auto":
+                backend = "auto";
+                return true;
+            case "wgc":
+                backend = "wgc";
+                return true;
+            case "dxgi":
+                backend = "dxgi";
+                return true;
+            case "print_window":
+                backend = "print_window";
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static bool TryNormalizeHumanize(string? raw, out string normalized)

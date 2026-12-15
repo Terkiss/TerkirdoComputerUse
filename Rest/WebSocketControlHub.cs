@@ -39,6 +39,23 @@ public sealed class WebSocketControlHub
     public const int TkrfHeaderBytes = 32;
     public const int MaxInboundMessageBytes = 256 * 1024; // 256 KiB
     public const int CloseCodeSessionSuperseded = 4001;
+    public const int MaxConsecutiveMalformedBinaryFrames = 64;
+    public const int MaxTkinBatchCount = 8;
+    public const double MaxTkinBatchBudgetMs = 2.0;
+
+    private static readonly JsonReaderOptions FastJsonReaderOptions = new()
+    {
+        MaxDepth = 32,
+        AllowTrailingCommas = false,
+        CommentHandling = JsonCommentHandling.Disallow
+    };
+
+    private static readonly JsonDocumentOptions FallbackJsonDocumentOptions = new()
+    {
+        MaxDepth = 32,
+        AllowTrailingCommas = false,
+        CommentHandling = JsonCommentHandling.Disallow
+    };
 
     public const byte FormatBgra32 = 0;
     public const byte FormatJpeg = 1;
@@ -236,7 +253,7 @@ public sealed class WebSocketControlHub
             currentSession.EnqueueJson(new
             {
                 @event = "session_ready",
-                version = "2.1.0",
+                version = BuildInfo.Version,
                 sessionId = currentSession.SessionId
             });
         }
@@ -269,7 +286,510 @@ public sealed class WebSocketControlHub
         }
     }
 
-    private sealed record QueuedInputCommand(string? Id, string Op, Dictionary<string, object?> Args);
+    /// <summary>
+    /// Cleanly terminates any active WebSocket control session, cancels active waits and frame streams,
+    /// and releases all held inputs (including <see cref="InputHoldOwner.Binary"/>) for ordered daemon teardown.
+    /// </summary>
+    public async Task ShutdownAllSessionsAsync(
+        WebSocketCloseStatus closeStatus = WebSocketCloseStatus.EndpointUnavailable,
+        string reason = "Daemon shutting down",
+        CancellationToken ct = default)
+    {
+        WsControlSession? active = null;
+        bool gateAcquired = false;
+        try
+        {
+            await _wsSessionGate.WaitAsync(ct).ConfigureAwait(false);
+            gateAcquired = true;
+            active = _activeWsSession;
+            _activeWsSession = null;
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                _wsSessionGate.Release();
+            }
+        }
+
+        if (active != null)
+        {
+            await active.StopWorkLoopsAsync(500).ConfigureAwait(false);
+            _ = ActiveInputTracker.ReleaseAll();
+            await active.SendCloseAsync(closeStatus, reason).ConfigureAwait(false);
+            active.AbortTransport();
+        }
+        else
+        {
+            _ = ActiveInputTracker.ReleaseAll();
+        }
+    }
+
+    internal enum WsInboundKind : byte
+    {
+        JsonCommand = 0,
+        TkinBinary = 1
+    }
+
+    internal readonly struct WsInboundEnvelope
+    {
+        public WsInboundKind Kind { get; }
+        public string? Id { get; }
+        public string? Op { get; }
+        public Dictionary<string, object?>? Args { get; }
+        public TkinPacket Tkin { get; }
+
+        private WsInboundEnvelope(string? id, string op, Dictionary<string, object?> args)
+        {
+            Kind = WsInboundKind.JsonCommand;
+            Id = id;
+            Op = op;
+            Args = args;
+            Tkin = default;
+        }
+
+        private WsInboundEnvelope(in TkinPacket packet)
+        {
+            Kind = WsInboundKind.TkinBinary;
+            Id = null;
+            Op = null;
+            Args = null;
+            Tkin = packet;
+        }
+
+        public static WsInboundEnvelope FromJson(string? id, string op, Dictionary<string, object?> args) =>
+            new(id, op, args);
+
+        public static WsInboundEnvelope FromTkin(in TkinPacket packet) =>
+            new(in packet);
+    }
+
+    internal enum WsTextParseOutcome : byte
+    {
+        ParsedFastPath = 0,
+        ParsedDocumentFallback = 1,
+        Error = 2
+    }
+
+    internal readonly struct WsParsedInboundCommand
+    {
+        public WsTextParseOutcome Outcome { get; init; }
+        public string? Id { get; init; }
+        public string? Op { get; init; }
+        public Dictionary<string, object?>? Args { get; init; }
+        public string? Error { get; init; }
+    }
+
+    /// <summary>
+    /// Zero-copy <see cref="Utf8JsonReader"/> fast-path for scalar WebSocket text commands.
+    /// Returns <c>true</c> if the message was completely parsed or deterministically rejected with an error;
+    /// returns <c>false</c> when nested objects/arrays require <see cref="JsonDocument"/> fallback.
+    /// </summary>
+    internal static bool TryParseInboundTextFastPath(
+        ReadOnlySpan<byte> utf8Bytes,
+        out string? reqId,
+        out string? op,
+        out Dictionary<string, object?>? args,
+        out string? error)
+    {
+        reqId = null;
+        op = null;
+        args = null;
+        error = null;
+
+        try
+        {
+            var reader = new Utf8JsonReader(utf8Bytes, FastJsonReaderOptions);
+            if (!reader.Read())
+            {
+                error = "Invalid JSON message: Empty JSON payload.";
+                return true;
+            }
+
+            if (reader.TokenType != JsonTokenType.StartObject)
+            {
+                error = "Command payload must be a JSON object.";
+                return true;
+            }
+
+            string? typeFallback = null;
+            Dictionary<string, object?>? explicitArgs = null;
+            Dictionary<string, object?>? topLevelArgs = null;
+
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject)
+                {
+                    break;
+                }
+
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                {
+                    error = "Invalid JSON message: Expected property name.";
+                    return true;
+                }
+
+                string propName = reader.GetString()!;
+                if (!reader.Read())
+                {
+                    error = "Invalid JSON message: Unexpected end of JSON payload.";
+                    return true;
+                }
+
+                if (string.Equals(propName, "id", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!TryReadIdAsString(ref reader, out reqId))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                if (string.Equals(propName, "op", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        op = reader.GetString();
+                    }
+                    else if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                if (string.Equals(propName, "args", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (reader.TokenType == JsonTokenType.StartObject)
+                    {
+                        explicitArgs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                        while (reader.Read())
+                        {
+                            if (reader.TokenType == JsonTokenType.EndObject)
+                            {
+                                break;
+                            }
+
+                            if (reader.TokenType != JsonTokenType.PropertyName)
+                            {
+                                error = "Invalid JSON message: Expected property name in args.";
+                                return true;
+                            }
+
+                            string argName = reader.GetString()!;
+                            if (!reader.Read())
+                            {
+                                error = "Invalid JSON message: Unexpected end of JSON payload in args.";
+                                return true;
+                            }
+
+                            if (!TryReadScalarJsonValue(ref reader, out object? argVal))
+                            {
+                                return false;
+                            }
+
+                            explicitArgs[argName] = argVal;
+                        }
+                        continue;
+                    }
+
+                    if (reader.TokenType == JsonTokenType.StartArray)
+                    {
+                        return false;
+                    }
+
+                    if (!TryReadScalarJsonValue(ref reader, out object? scalarArgsVal))
+                    {
+                        return false;
+                    }
+
+                    topLevelArgs ??= new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                    topLevelArgs[propName] = scalarArgsVal;
+                    continue;
+                }
+
+                if (string.Equals(propName, "type", StringComparison.OrdinalIgnoreCase) &&
+                    reader.TokenType == JsonTokenType.String)
+                {
+                    typeFallback = reader.GetString();
+                    topLevelArgs ??= new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                    topLevelArgs[propName] = typeFallback;
+                    continue;
+                }
+
+                if (!TryReadScalarJsonValue(ref reader, out object? propVal))
+                {
+                    return false;
+                }
+
+                topLevelArgs ??= new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+                topLevelArgs[propName] = propVal;
+            }
+
+            if (reader.TokenType != JsonTokenType.EndObject)
+            {
+                error = "Invalid JSON message: Truncated JSON object.";
+                return true;
+            }
+
+            if (reader.Read())
+            {
+                error = "Invalid JSON message: Unexpected trailing data after JSON object.";
+                return true;
+            }
+
+            op ??= typeFallback;
+            if (string.IsNullOrWhiteSpace(op))
+            {
+                error = "Missing required 'op' field.";
+                return true;
+            }
+
+            args = explicitArgs ?? topLevelArgs;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Invalid JSON message: {ex.Message}";
+            return true;
+        }
+    }
+
+    internal static WsParsedInboundCommand ParseInboundTextMessage(ReadOnlyMemory<byte> utf8Memory)
+    {
+        if (TryParseInboundTextFastPath(utf8Memory.Span, out string? reqId, out string? op, out var args, out string? fastError))
+        {
+            if (fastError != null)
+            {
+                return new WsParsedInboundCommand
+                {
+                    Outcome = WsTextParseOutcome.Error,
+                    Id = reqId,
+                    Op = op,
+                    Error = fastError
+                };
+            }
+
+            return new WsParsedInboundCommand
+            {
+                Outcome = WsTextParseOutcome.ParsedFastPath,
+                Id = reqId,
+                Op = op,
+                Args = args ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            };
+        }
+
+        string? fallbackId = null;
+        string? fallbackOp = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(utf8Memory, FallbackJsonDocumentOptions);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return new WsParsedInboundCommand
+                {
+                    Outcome = WsTextParseOutcome.Error,
+                    Error = "Command payload must be a JSON object."
+                };
+            }
+
+            if (root.TryGetProperty("id", out var idProp) && idProp.ValueKind != JsonValueKind.Null)
+            {
+                fallbackId = idProp.ToString();
+            }
+
+            if (root.TryGetProperty("op", out var opProp) && opProp.ValueKind == JsonValueKind.String)
+            {
+                fallbackOp = opProp.GetString();
+            }
+            else if (root.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.String)
+            {
+                fallbackOp = typeProp.GetString();
+            }
+
+            if (string.IsNullOrWhiteSpace(fallbackOp))
+            {
+                return new WsParsedInboundCommand
+                {
+                    Outcome = WsTextParseOutcome.Error,
+                    Id = fallbackId,
+                    Error = "Missing required 'op' field."
+                };
+            }
+
+            var fallbackArgs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            if (root.TryGetProperty("args", out var argsProp) && argsProp.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var p in argsProp.EnumerateObject())
+                {
+                    fallbackArgs[p.Name] = ToolHandlers.JsonElementToObject(p.Value);
+                }
+            }
+            else
+            {
+                foreach (var p in root.EnumerateObject())
+                {
+                    if (!string.Equals(p.Name, "id", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(p.Name, "op", StringComparison.OrdinalIgnoreCase))
+                    {
+                        fallbackArgs[p.Name] = ToolHandlers.JsonElementToObject(p.Value);
+                    }
+                }
+            }
+
+            return new WsParsedInboundCommand
+            {
+                Outcome = WsTextParseOutcome.ParsedDocumentFallback,
+                Id = fallbackId,
+                Op = fallbackOp,
+                Args = fallbackArgs
+            };
+        }
+        catch (Exception ex)
+        {
+            return new WsParsedInboundCommand
+            {
+                Outcome = WsTextParseOutcome.Error,
+                Id = fallbackId,
+                Op = fallbackOp,
+                Error = $"Invalid JSON message: {ex.Message}"
+            };
+        }
+    }
+
+    private static bool TryReadScalarJsonValue(ref Utf8JsonReader reader, out object? value)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.String:
+                value = reader.GetString();
+                return true;
+            case JsonTokenType.Number:
+                value = reader.TryGetInt64(out long l) ? (object)l : reader.GetDouble();
+                return true;
+            case JsonTokenType.True:
+                value = true;
+                return true;
+            case JsonTokenType.False:
+                value = false;
+                return true;
+            case JsonTokenType.Null:
+                value = null;
+                return true;
+            default:
+                value = null;
+                return false;
+        }
+    }
+
+    private static bool TryReadIdAsString(ref Utf8JsonReader reader, out string? id)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.Null:
+                id = null;
+                return true;
+            case JsonTokenType.String:
+                id = reader.GetString();
+                return true;
+            case JsonTokenType.Number:
+                id = reader.TryGetInt64(out long l)
+                    ? l.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    : reader.GetDouble().ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            case JsonTokenType.True:
+                id = "True";
+                return true;
+            case JsonTokenType.False:
+                id = "False";
+                return true;
+            default:
+                id = null;
+                return false;
+        }
+    }
+
+    internal static TkinErrorCode ExecuteTkinFrameZeroAllocLocked(
+        ReadOnlySpan<byte> frame,
+        IntPtr targetHwnd = default,
+        long targetCreationFileTime = 0)
+    {
+        if (!TkinProtocol.TryParse(frame, out var packet, out var parseErr))
+        {
+            return parseErr;
+        }
+
+        if (ActiveInputTracker.HasArmedHandoff)
+        {
+            _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+        }
+
+        return InputInjector.ExecuteTkinZeroAllocLocked(
+            in packet,
+            targetHwnd,
+            targetPid: unchecked((int)packet.TargetPid),
+            targetCreationFileTime: targetCreationFileTime);
+    }
+
+    /// <summary>
+    /// Safe, zero-allocation test interceptor wrapping <see cref="ActiveInputTracker.SendInputPtrOverride"/>
+    /// so test assemblies without <c>AllowUnsafeBlocks</c> can verify TKIN dispatches and 0 B/frame allocations.
+    /// </summary>
+    internal sealed class TkinSendInputInterceptor : IDisposable
+    {
+        private readonly ActiveInputTracker.SendInputPtrDelegate? _previous;
+        private long _callCount;
+        private long _inputCount;
+        private int _lastMoveDx;
+        private int _lastMoveDy;
+        private uint _lastWheelData;
+        private int _disposed;
+
+        public long CallCount => Volatile.Read(ref _callCount);
+        public long InputCount => Volatile.Read(ref _inputCount);
+        public int LastMoveDx => Volatile.Read(ref _lastMoveDx);
+        public int LastMoveDy => Volatile.Read(ref _lastMoveDy);
+        public uint LastWheelData => Volatile.Read(ref _lastWheelData);
+
+        public unsafe TkinSendInputInterceptor()
+        {
+            _previous = ActiveInputTracker.SendInputPtrOverride;
+            ActiveInputTracker.SendInputPtrOverride = OnSendInput;
+        }
+
+        private unsafe uint OnSendInput(uint nInputs, NativeMethods.INPUT* pInputs, int cbSize)
+        {
+            Interlocked.Increment(ref _callCount);
+            Interlocked.Add(ref _inputCount, nInputs);
+            for (uint i = 0; i < nInputs; i++)
+            {
+                if (pInputs[i].type == NativeMethods.INPUT_MOUSE)
+                {
+                    uint flags = pInputs[i].u.mi.dwFlags;
+                    if ((flags & NativeMethods.MOUSEEVENTF_MOVE) != 0 &&
+                        (flags & NativeMethods.MOUSEEVENTF_ABSOLUTE) == 0)
+                    {
+                        Volatile.Write(ref _lastMoveDx, pInputs[i].u.mi.dx);
+                        Volatile.Write(ref _lastMoveDy, pInputs[i].u.mi.dy);
+                    }
+                    if ((flags & (NativeMethods.MOUSEEVENTF_WHEEL | NativeMethods.MOUSEEVENTF_HWHEEL)) != 0)
+                    {
+                        Volatile.Write(ref _lastWheelData, pInputs[i].u.mi.mouseData);
+                    }
+                }
+            }
+            return nInputs;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                ActiveInputTracker.SendInputPtrOverride = _previous;
+            }
+        }
+    }
 
     private sealed class WsControlSession : IDisposable
     {
@@ -286,7 +806,7 @@ public sealed class WebSocketControlHub
             SingleReader = true,
             SingleWriter = false
         });
-        private readonly Channel<QueuedInputCommand> _inputInbox = Channel.CreateBounded<QueuedInputCommand>(new BoundedChannelOptions(64)
+        private readonly Channel<WsInboundEnvelope> _inputInbox = Channel.CreateBounded<WsInboundEnvelope>(new BoundedChannelOptions(64)
         {
             SingleReader = true,
             SingleWriter = false,
@@ -294,6 +814,13 @@ public sealed class WebSocketControlHub
         });
         private readonly LatestFrameBox _frameBox = new();
         private readonly SemaphoreSlim _outboundWake = new(0, int.MaxValue);
+
+        private int _consecutiveMalformedBinaryFrames;
+        private uint _cachedTkinPid;
+        private IntPtr _cachedTkinHwnd;
+        private long _cachedTkinCreationFt;
+        private long _cachedTkinResolvedTicks;
+        private static readonly long TkinTargetCacheTtlTicks = (long)(0.150 * Stopwatch.Frequency);
 
         private Task? _writerTask;
         private Task? _inputWorkerTask;
@@ -391,6 +918,11 @@ public sealed class WebSocketControlHub
         public void AbortTransport()
         {
             try { _transportAbortCts.Cancel(); } catch { }
+        }
+
+        public async Task SendCloseAsync(WebSocketCloseStatus closeStatus, string reason)
+        {
+            await SafeCloseAsync(closeStatus, reason).ConfigureAwait(false);
         }
 
         public async Task SendSupersededAndCloseAsync()
@@ -516,13 +1048,25 @@ public sealed class WebSocketControlHub
                         continue;
                     }
 
-                    if (result.MessageType != WebSocketMessageType.Text)
+                    if (result.MessageType == WebSocketMessageType.Binary)
                     {
-                        EnqueueJson(new { ok = false, error = "Inbound binary frames are not supported; send UTF-8 JSON text commands." });
+                        if (HandleInboundBinaryMessage(msgBuf.AsSpan(0, totalBytes)))
+                        {
+                            await SafeCloseAsync(
+                                WebSocketCloseStatus.InvalidMessageType,
+                                "Too many consecutive malformed binary frames").ConfigureAwait(false);
+                            return;
+                        }
                         continue;
                     }
 
-                    HandleInboundTextMessage(msgBuf.AsSpan(0, totalBytes));
+                    if (result.MessageType != WebSocketMessageType.Text)
+                    {
+                        EnqueueJson(new { ok = false, error = "Unsupported WebSocket message type." });
+                        continue;
+                    }
+
+                    HandleInboundTextMessage(new ReadOnlyMemory<byte>(msgBuf, 0, totalBytes));
                 }
             }
             catch (OperationCanceledException)
@@ -540,142 +1084,174 @@ public sealed class WebSocketControlHub
             }
         }
 
-        private void HandleInboundTextMessage(ReadOnlySpan<byte> utf8Bytes)
+        private bool HandleInboundBinaryMessage(ReadOnlySpan<byte> frame)
         {
-            string? reqId = null;
-            string? op = null;
-
-            try
+            if (!TkinProtocol.TryParse(frame, out var packet, out var errCode))
             {
-                var docOpts = new JsonDocumentOptions { MaxDepth = 32 };
-                using var doc = JsonDocument.Parse(utf8Bytes.ToArray(), docOpts);
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object)
-                {
-                    EnqueueJson(new { ok = false, error = "Command payload must be a JSON object." });
-                    return;
-                }
+                _consecutiveMalformedBinaryFrames++;
+                ushort seqIfAvailable = frame.Length >= TkinProtocol.PacketSize
+                    ? BinaryPrimitives.ReadUInt16LittleEndian(frame.Slice(0x1E))
+                    : (ushort)0;
+                EmitTkinError(seqIfAvailable, errCode);
+                return _consecutiveMalformedBinaryFrames >= MaxConsecutiveMalformedBinaryFrames;
+            }
 
-                if (root.TryGetProperty("id", out var idProp) && idProp.ValueKind != JsonValueKind.Null)
-                {
-                    reqId = idProp.ToString();
-                }
+            _consecutiveMalformedBinaryFrames = 0;
 
-                if (root.TryGetProperty("op", out var opProp) && opProp.ValueKind == JsonValueKind.String)
-                {
-                    op = opProp.GetString();
-                }
-                else if (root.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.String)
-                {
-                    op = typeProp.GetString();
-                }
+            if (packet.Op == TkinOp.Ping)
+            {
+                EmitTkinAck(packet.Seq);
+                return false;
+            }
 
-                if (string.IsNullOrWhiteSpace(op))
+            if (!_inputInbox.Writer.TryWrite(WsInboundEnvelope.FromTkin(in packet)))
+            {
+                EnqueueJson(new
                 {
-                    EnqueueJson(new { id = reqId, ok = false, error = "Missing required 'op' field." });
-                    return;
-                }
+                    ok = false,
+                    op = "tkin_error",
+                    seq = packet.Seq,
+                    code = "tkin-queue-full",
+                    reason = "Session input command queue is full."
+                });
+            }
 
-                var args = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-                if (root.TryGetProperty("args", out var argsProp) && argsProp.ValueKind == JsonValueKind.Object)
-                {
-                    foreach (var p in argsProp.EnumerateObject())
+            return false;
+        }
+
+        private void EmitTkinAck(ushort seq)
+        {
+            EnqueueJson(new
+            {
+                ok = true,
+                op = "tkin_ack",
+                seq,
+                code = "ok"
+            });
+        }
+
+        private void EmitTkinError(ushort seq, TkinErrorCode err)
+        {
+            EnqueueJson(new
+            {
+                ok = false,
+                op = "tkin_error",
+                seq,
+                code = TkinProtocol.GetErrorCode(err),
+                reason = TkinProtocol.GetErrorReason(err)
+            });
+        }
+
+        private void HandleInboundTextMessage(ReadOnlyMemory<byte> utf8Memory)
+        {
+            var parsed = ParseInboundTextMessage(utf8Memory);
+            if (parsed.Outcome == WsTextParseOutcome.Error)
+            {
+                EnqueueJson(new { id = parsed.Id, ok = false, op = parsed.Op, error = parsed.Error });
+                return;
+            }
+
+            string? reqId = parsed.Id;
+            string normOp = parsed.Op!.Trim().ToLowerInvariant();
+            var args = parsed.Args ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+
+            if (normOp is "timeslices" or "execute-timeslices")
+            {
+                normOp = "execute_timeslices";
+            }
+            else if (normOp is "probe" or "probe-screen")
+            {
+                normOp = "probe_screen";
+            }
+
+            switch (normOp)
+            {
+                case "ping":
+                    EnqueueJson(new
                     {
-                        args[p.Name] = ToolHandlers.JsonElementToObject(p.Value);
-                    }
-                }
-                else
-                {
-                    foreach (var p in root.EnumerateObject())
-                    {
-                        if (!string.Equals(p.Name, "id", StringComparison.OrdinalIgnoreCase) &&
-                            !string.Equals(p.Name, "op", StringComparison.OrdinalIgnoreCase))
+                        id = reqId,
+                        ok = true,
+                        op = "ping",
+                        result = new
                         {
-                            args[p.Name] = ToolHandlers.JsonElementToObject(p.Value);
+                            pong = true,
+                            timestampQpcUs = (ulong)((double)Stopwatch.GetTimestamp() * 1_000_000.0 / Stopwatch.Frequency),
+                            droppedFrames = _frameBox.DroppedFrames
                         }
-                    }
-                }
+                    });
+                    return;
 
-                string normOp = op.Trim().ToLowerInvariant();
-                if (normOp is "timeslices" or "execute-timeslices")
+                case "release_inputs" or "release-inputs":
+                    var released = ActiveInputTracker.ReleaseAll();
+                    EnqueueJson(new { id = reqId, ok = true, op = "release_inputs", result = released });
+                    return;
+
+                case "subscribe_frames":
+                    StartFrameStream(reqId, args);
+                    return;
+
+                case "unsubscribe_frames":
+                    StopFrameStream();
+                    EnqueueJson(new { id = reqId, ok = true, op = "unsubscribe_frames", result = new { subscribed = false, droppedFrames = _frameBox.DroppedFrames } });
+                    return;
+
+                case "cancel_wait":
+                    CancelActiveWait();
+                    EnqueueJson(new { id = reqId, ok = true, op = "cancel_wait" });
+                    return;
+
+                case "wait_for" or "wait-for":
+                    _ = Task.Run(() => ExecuteWaitOnSocketAsync(reqId, args));
+                    return;
+            }
+
+            if (UnifiedToolRegistry.TryGetDescriptor(normOp, out var desc) && desc != null)
+            {
+                string canonicalOp = desc.Name;
+                switch (desc.ExecutionKind)
                 {
-                    normOp = "execute_timeslices";
-                }
-                switch (normOp)
-                {
-                    case "ping":
-                        EnqueueJson(new
+                    case ExecutionKind.ReadOnlyLockFree:
+                        _ = Task.Run(() =>
                         {
-                            id = reqId,
-                            ok = true,
-                            op = "ping",
-                            result = new
+                            try
                             {
-                                pong = true,
-                                timestampQpcUs = (ulong)((double)Stopwatch.GetTimestamp() * 1_000_000.0 / Stopwatch.Frequency),
-                                droppedFrames = _frameBox.DroppedFrames
+                                var readRes = _handlers.CallTool(canonicalOp, args);
+                                SendToolCallAck(reqId, canonicalOp, readRes);
+                            }
+                            catch (Exception ex)
+                            {
+                                EnqueueJson(new { id = reqId, ok = false, op = canonicalOp, error = ex.Message });
                             }
                         });
-                        break;
+                        return;
 
-                    case "release_inputs" or "release-inputs":
-                        var released = ActiveInputTracker.ReleaseAll();
-                        EnqueueJson(new { id = reqId, ok = true, op = "release_inputs", result = released });
-                        break;
-
-                    case "probe" or "probe_screen" or "probe-screen":
+                    case ExecutionKind.ProcessLifecycle:
                         _ = Task.Run(() =>
                         {
-                            var probeRes = _handlers.CallTool("probe_screen", args);
-                            SendToolCallAck(reqId, "probe_screen", probeRes);
+                            try
+                            {
+                                var procRes = _handlers.CallTool(canonicalOp, args);
+                                SendToolCallAck(reqId, canonicalOp, procRes);
+                            }
+                            catch (Exception ex)
+                            {
+                                EnqueueJson(new { id = reqId, ok = false, op = canonicalOp, error = ex.Message });
+                            }
                         });
-                        break;
+                        return;
 
-                    case "manage_shared_frame" or "shared_frame" or "shared-frame":
-                        _ = Task.Run(() =>
+                    case ExecutionKind.ActionLocked:
+                        if (!_inputInbox.Writer.TryWrite(WsInboundEnvelope.FromJson(reqId, canonicalOp, args)))
                         {
-                            var shmRes = _handlers.ManageSharedFrame(args);
-                            SendToolCallAck(reqId, "manage_shared_frame", shmRes);
-                        });
-                        break;
-
-                    case "subscribe_frames":
-                        StartFrameStream(reqId, args);
-                        break;
-
-                    case "unsubscribe_frames":
-                        StopFrameStream();
-                        EnqueueJson(new { id = reqId, ok = true, op = "unsubscribe_frames", result = new { subscribed = false, droppedFrames = _frameBox.DroppedFrames } });
-                        break;
-
-                    case "cancel_wait":
-                        CancelActiveWait();
-                        EnqueueJson(new { id = reqId, ok = true, op = "cancel_wait" });
-                        break;
-
-                    case "wait_for" or "wait-for":
-                        _ = Task.Run(() => ExecuteWaitOnSocketAsync(reqId, args));
-                        break;
-
-                    case "get_app_state" or "query" or "list_apps" or "capture_screen":
-                        _ = Task.Run(() =>
-                        {
-                            var readRes = _handlers.CallTool(normOp, args);
-                            SendToolCallAck(reqId, normOp, readRes);
-                        });
-                        break;
-
-                    default:
-                        if (!_inputInbox.Writer.TryWrite(new QueuedInputCommand(reqId, normOp, args)))
-                        {
-                            EnqueueJson(new { id = reqId, ok = false, op = normOp, error = "Session input command queue is full (64)." });
+                            EnqueueJson(new { id = reqId, ok = false, op = canonicalOp, error = "Session input command queue is full (64)." });
                         }
-                        break;
+                        return;
                 }
             }
-            catch (Exception ex)
+
+            if (!_inputInbox.Writer.TryWrite(WsInboundEnvelope.FromJson(reqId, normOp, args)))
             {
-                EnqueueJson(new { id = reqId, ok = false, op, error = $"Invalid JSON message: {ex.Message}" });
+                EnqueueJson(new { id = reqId, ok = false, op = normOp, error = "Session input command queue is full (64)." });
             }
         }
 
@@ -729,29 +1305,55 @@ public sealed class WebSocketControlHub
         {
             try
             {
-                await foreach (var cmd in _inputInbox.Reader.ReadAllAsync(_workCts.Token).ConfigureAwait(false))
+                while (await _inputInbox.Reader.WaitToReadAsync(_workCts.Token).ConfigureAwait(false))
                 {
-                    try
+                    while (!_workCts.IsCancellationRequested && _inputInbox.Reader.TryRead(out var item))
                     {
-                        if (!cmd.Args.ContainsKey("skip_snapshot") && !cmd.Args.ContainsKey("skipSnapshot"))
+                        if (item.Kind == WsInboundKind.TkinBinary)
                         {
-                            cmd.Args["skip_snapshot"] = true;
+                            TkinPacket firstPacket = item.Tkin;
+                            try
+                            {
+                                _ = await ActionLock.ExecuteAsync(
+                                    () => ExecuteTkinBatchLocked(firstPacket),
+                                    timeoutMs: 35_000,
+                                    cancellationToken: _workCts.Token).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                return;
+                            }
+                            catch (Exception)
+                            {
+                                EmitTkinError(firstPacket.Seq, TkinErrorCode.MalformedPacket);
+                            }
+                            continue;
                         }
 
-                        var res = await ActionLock.ExecuteAsync(
-                            () => _handlers.ExecuteActionLocked(cmd.Op, cmd.Args, _workCts.Token),
-                            timeoutMs: 35_000,
-                            cancellationToken: _workCts.Token).ConfigureAwait(false);
+                        string cmdOp = item.Op!;
+                        var cmdArgs = item.Args!;
+                        try
+                        {
+                            if (!cmdArgs.ContainsKey("skip_snapshot") && !cmdArgs.ContainsKey("skipSnapshot"))
+                            {
+                                cmdArgs["skip_snapshot"] = true;
+                            }
 
-                        SendToolCallAck(cmd.Id, cmd.Op, res);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        EnqueueJson(new { id = cmd.Id, ok = false, op = cmd.Op, error = ex.Message });
+                            var res = await ActionLock.ExecuteAsync(
+                                () => _handlers.ExecuteActionLocked(cmdOp, cmdArgs, _workCts.Token),
+                                timeoutMs: 35_000,
+                                cancellationToken: _workCts.Token).ConfigureAwait(false);
+
+                            SendToolCallAck(item.Id, cmdOp, res);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+                        catch (Exception ex)
+                        {
+                            EnqueueJson(new { id = item.Id, ok = false, op = cmdOp, error = ex.Message });
+                        }
                     }
                 }
             }
@@ -759,6 +1361,107 @@ public sealed class WebSocketControlHub
             {
                 // Clean shutdown
             }
+        }
+
+        private bool ExecuteTkinBatchLocked(TkinPacket current)
+        {
+            long batchStartTicks = Stopwatch.GetTimestamp();
+            long maxBudgetTicks = (long)(MaxTkinBatchBudgetMs * Stopwatch.Frequency / 1000.0);
+            int processed = 0;
+
+            while (true)
+            {
+                if (PanicBrake.IsTripped)
+                {
+                    EmitTkinError(current.Seq, TkinErrorCode.PanicChordBlocked);
+                    return false;
+                }
+
+                ExecuteSingleTkinLocked(in current);
+                processed++;
+
+                if (processed >= MaxTkinBatchCount || _workCts.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (Stopwatch.GetTimestamp() - batchStartTicks >= maxBudgetTicks)
+                {
+                    break;
+                }
+
+                if (!_inputInbox.Reader.TryPeek(out var next) || next.Kind != WsInboundKind.TkinBinary)
+                {
+                    break;
+                }
+
+                if (!_inputInbox.Reader.TryRead(out var nextRead))
+                {
+                    break;
+                }
+
+                current = nextRead.Tkin;
+            }
+
+            return true;
+        }
+
+        private void ExecuteSingleTkinLocked(in TkinPacket packet)
+        {
+            if (ActiveInputTracker.HasArmedHandoff)
+            {
+                _ = ActiveInputTracker.CancelAndDrainPendingHandoff();
+            }
+
+            IntPtr targetHwnd = IntPtr.Zero;
+            long targetCreationFt = 0;
+            uint targetPid = packet.TargetPid;
+            if (targetPid > 0)
+            {
+                ResolveTkinTargetCached(targetPid, out targetHwnd, out targetCreationFt);
+            }
+
+            TkinErrorCode err = InputInjector.ExecuteTkinZeroAllocLocked(
+                in packet,
+                targetHwnd,
+                targetPid: unchecked((int)targetPid),
+                targetCreationFileTime: targetCreationFt);
+
+            if (err != TkinErrorCode.None)
+            {
+                EmitTkinError(packet.Seq, err);
+            }
+            else if (packet.RequestAck)
+            {
+                EmitTkinAck(packet.Seq);
+            }
+        }
+
+        private void ResolveTkinTargetCached(uint targetPid, out IntPtr targetHwnd, out long creationFt)
+        {
+            long nowTicks = Stopwatch.GetTimestamp();
+            if (_cachedTkinPid == targetPid &&
+                _cachedTkinHwnd != IntPtr.Zero &&
+                (nowTicks - _cachedTkinResolvedTicks) <= TkinTargetCacheTtlTicks &&
+                NativeMethods.IsWindow(_cachedTkinHwnd))
+            {
+                if (NativeMethods.GetWindowThreadProcessId(_cachedTkinHwnd, out uint ownerPid) != 0 &&
+                    ownerPid == targetPid)
+                {
+                    targetHwnd = _cachedTkinHwnd;
+                    creationFt = _cachedTkinCreationFt;
+                    return;
+                }
+            }
+
+            int pidInt = unchecked((int)targetPid);
+            targetHwnd = WindowManager.GetTargetHwndByPid(pidInt);
+            _ = InputInjector.TryGetProcessCreationFileTime(pidInt, out creationFt);
+
+            _cachedTkinPid = targetPid;
+            _cachedTkinHwnd = targetHwnd;
+            _cachedTkinCreationFt = creationFt;
+            _cachedTkinResolvedTicks = nowTicks;
         }
 
         private void SendToolCallAck(string? reqId, string op, ToolCallResult res)

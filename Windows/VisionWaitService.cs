@@ -48,7 +48,9 @@ public static class VisionWaitService
         int? consecutiveHits,
         VisionWaitReactionSpec? onMatch,
         Func<string, Dictionary<string, object?>, ToolCallResult>? lockedReactionDispatcher = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default,
+        int? imageWidth = null,
+        int? imageHeight = null) =>
         WaitAsync(
             automationService,
             app,
@@ -63,7 +65,9 @@ public static class VisionWaitService
             consecutiveHits,
             onMatch,
             lockedReactionDispatcher,
-            cancellationToken).GetAwaiter().GetResult();
+            cancellationToken,
+            imageWidth,
+            imageHeight).GetAwaiter().GetResult();
 
     public static async Task<VisionWaitResult> WaitAsync(
         AutomationService automationService,
@@ -79,7 +83,9 @@ public static class VisionWaitService
         int? consecutiveHits,
         VisionWaitReactionSpec? onMatch,
         Func<string, Dictionary<string, object?>, ToolCallResult>? lockedReactionDispatcher = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? imageWidth = null,
+        int? imageHeight = null)
     {
         var cfg = OcuConfig.GetEffectiveValues();
         int defaultPollHz = cfg.TryGetValue("vision.waitPollHz", out var phz) && phz is int iPhz ? iPhz : 120;
@@ -116,23 +122,24 @@ public static class VisionWaitService
             ValidateReactionSpec(onMatch);
         }
 
-        // Validate target app/strict PID and coordinate_space up front BEFORE WaitConcurrencyGate (404 / 400 precedence)
+        // Validate target app/strict PID and 6-value coordinate_space up front BEFORE WaitConcurrencyGate (404 / 400 precedence)
         bool hasTargetApp = !string.IsNullOrWhiteSpace(app) || pid.HasValue;
         Process? resolvedProcess = null;
+        bool snapshotClientOnly = false;
         string normSpace;
         if (hasTargetApp)
         {
             resolvedProcess = automationService.ResolveApp(app, pid);
             var currentSnapshot = automationService.GetCurrentSnapshot(app, pid);
-            normSpace = WindowManager.NormalizeCoordinateSpace(
+            snapshotClientOnly = currentSnapshot?.ClientOnly == true;
+            normSpace = CoordinateTransform.ParseCoordinateSpace(
                 coordinateSpace,
-                hasTargetApp: true,
-                snapshotClientOnly: currentSnapshot?.ClientOnly == true);
+                defaultSpace: snapshotClientOnly ? "client" : "window");
         }
         else
         {
-            normSpace = WindowManager.NormalizeCoordinateSpace(coordinateSpace, hasTargetApp: false);
-            if (normSpace != "screen")
+            normSpace = CoordinateTransform.ParseCoordinateSpace(coordinateSpace, defaultSpace: "screen");
+            if (normSpace is "window" or "client")
             {
                 throw new ArgumentException($"coordinate_space '{normSpace}' requires a target application ('app' or 'pid').");
             }
@@ -148,11 +155,46 @@ public static class VisionWaitService
         {
             NativeMethods.EnsurePerMonitorDpiAwareness();
 
-            // Execute ScreenProbe.CompileSpecs and display validation immediately inside try AFTER WaitConcurrencyGate
-            // so 5th-waiter saturation returns HTTP 429 before detailed spec/display checks.
-            CompiledProbePlan plan = ScreenProbe.CompileSpecs(points, regions);
+            IntPtr cachedHwnd = IntPtr.Zero;
+            if (resolvedProcess != null)
+            {
+                cachedHwnd = WindowManager.GetTargetHwnd(resolvedProcess);
+                if (cachedHwnd == IntPtr.Zero)
+                {
+                    cachedHwnd = resolvedProcess.MainWindowHandle;
+                }
+            }
+
+            // Resolve 6-value coordinate_space & compile ROI specs UP FRONT before entering the hot 120-240Hz poll loop
+            // so warm steady-state ticks maintain 0 B/poll heap allocation and never call CursorService.
+            var (captureSpace, liveOriginX, liveOriginY, liveContainerW, liveContainerH, resolvedBasis, _, _) =
+                ScreenProbe.ResolveProbeSpaceContext(
+                    automationService,
+                    resolvedProcess,
+                    cachedHwnd,
+                    hasTargetApp,
+                    snapshotClientOnly,
+                    display,
+                    normSpace);
+
+            CompiledProbePlan plan = ScreenProbe.CompileSpecsForSpace(
+                points,
+                regions,
+                normSpace,
+                captureSpace,
+                hasTargetApp,
+                liveOriginX,
+                liveOriginY,
+                liveContainerW,
+                liveContainerH,
+                resolvedBasis,
+                imageWidth,
+                imageHeight);
+
             string targetDisplay = string.IsNullOrWhiteSpace(display) ? "1" : display.Trim();
-            if (!hasTargetApp && !string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
+            if (!hasTargetApp &&
+                !plan.NeedsProjectionBackToRequestedSpace &&
+                !string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
             {
                 ScreenCapture.ResolveScreenCaptureRect(
                     targetDisplay,
@@ -182,16 +224,6 @@ public static class VisionWaitService
 
             bool[] regionMatchedFlags = plan.Regions.Length > 0 ? new bool[plan.Regions.Length] : [];
             bool matchAny = normMatchMode == "any";
-
-            IntPtr cachedHwnd = IntPtr.Zero;
-            if (resolvedProcess != null)
-            {
-                cachedHwnd = WindowManager.GetTargetHwnd(resolvedProcess);
-                if (cachedHwnd == IntPtr.Zero)
-                {
-                    cachedHwnd = resolvedProcess.MainWindowHandle;
-                }
-            }
 
             StaticFrameKey lastStaticKey = default;
             bool lastPollMatched = false;
@@ -274,6 +306,8 @@ public static class VisionWaitService
                     resolvedSpace,
                     centroidX,
                     centroidY,
+                    imageWidth,
+                    imageHeight,
                     out string? prepError);
 
                 if (prepError != null)
@@ -360,6 +394,7 @@ public static class VisionWaitService
         int screenY = minY;
         NativeMethods.RECT clientRect = default;
 
+        string captureSpace = plan.CaptureSpace;
         if (hasTargetApp)
         {
             if (cachedHwnd == IntPtr.Zero ||
@@ -375,7 +410,7 @@ public static class VisionWaitService
                 }
             }
 
-            if (normSpace == "client")
+            if (captureSpace == "client")
             {
                 if (!NativeMethods.TryGetClientScreenRect(cachedHwnd, out clientRect))
                 {
@@ -394,7 +429,7 @@ public static class VisionWaitService
                     out screenX,
                     out screenY);
             }
-            else if (normSpace == "window")
+            else if (captureSpace == "window")
             {
                 _ = ScreenCapture.TryAcquireWindowRegionLease(
                     cachedHwnd,
@@ -415,7 +450,8 @@ public static class VisionWaitService
         }
         else
         {
-            if (string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
+            if (plan.NeedsProjectionBackToRequestedSpace ||
+                string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
             {
                 _ = DxgiCapture.TryAcquireRegionLease(minX, minY, bboxW, bboxH, IntPtr.Zero, 0u, out lease);
             }
@@ -467,7 +503,7 @@ public static class VisionWaitService
         if (hasTargetApp)
         {
             var windowBounds = resolvedProcess != null ? automationService.GetWindowBounds(resolvedProcess, null, cachedHwnd) : null;
-            if (normSpace == "client")
+            if (captureSpace == "client")
             {
                 capturedBitmap = ScreenCapture.CaptureWindowRawBitmap(
                     windowBounds,
@@ -486,7 +522,7 @@ public static class VisionWaitService
                     bboxH,
                     fastNonBlocking: true);
             }
-            else if (normSpace == "window")
+            else if (captureSpace == "window")
             {
                 capturedBitmap = ScreenCapture.CaptureWindowRawBitmap(
                     windowBounds,
@@ -515,7 +551,8 @@ public static class VisionWaitService
         }
         else
         {
-            if (string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
+            if (plan.NeedsProjectionBackToRequestedSpace ||
+                string.Equals(targetDisplay, "all", StringComparison.OrdinalIgnoreCase))
             {
                 capturedBitmap = ScreenCapture.CaptureAbsoluteScreenRectBitmap(minX, minY, bboxW, bboxH, fastNonBlocking: true);
             }
@@ -888,6 +925,8 @@ public static class VisionWaitService
         string resolvedCoordinateSpace,
         double? centroidX,
         double? centroidY,
+        int? explicitImageWidth,
+        int? explicitImageHeight,
         out string? error)
     {
         error = null;
@@ -929,6 +968,18 @@ public static class VisionWaitService
         if (!args.ContainsKey("coordinate_space") && !args.ContainsKey("coordinateSpace"))
         {
             args["coordinate_space"] = resolvedCoordinateSpace;
+        }
+
+        if (string.Equals(resolvedCoordinateSpace, "image", StringComparison.OrdinalIgnoreCase))
+        {
+            if (explicitImageWidth.HasValue && !args.ContainsKey("image_width") && !args.ContainsKey("imageWidth"))
+            {
+                args["image_width"] = explicitImageWidth.Value;
+            }
+            if (explicitImageHeight.HasValue && !args.ContainsKey("image_height") && !args.ContainsKey("imageHeight"))
+            {
+                args["image_height"] = explicitImageHeight.Value;
+            }
         }
 
         if (!args.ContainsKey("skip_snapshot") && !args.ContainsKey("skipSnapshot"))

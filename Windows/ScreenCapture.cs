@@ -6,8 +6,24 @@ using TerkirdoComputer.Core;
 
 namespace TerkirdoComputer.Windows;
 
+public readonly record struct ScreenCaptureMetadata(
+    int CaptureWidth,
+    int CaptureHeight,
+    int ImageWidth,
+    int ImageHeight,
+    double ScaleX,
+    double ScaleY,
+    string CaptureBackend,
+    string? CaptureBackendFallbackReason,
+    bool CursorDrawn,
+    int PostClampRegionOffsetX,
+    int PostClampRegionOffsetY,
+    int OriginX,
+    int OriginY);
+
 public static class ScreenCapture
 {
+    private static readonly IReadOnlyList<string> ValidCaptureBackends = ["auto", "wgc", "dxgi", "print_window"];
     private static readonly ImageCodecInfo? CachedJpegEncoder =
         ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
 
@@ -65,7 +81,8 @@ public static class ScreenCapture
     public static ImageCaptureConfig ApplyOverrides(
         ImageCaptureConfig baseCfg,
         string? formatOverride = null,
-        int? maxDimensionOverride = null)
+        int? maxDimensionOverride = null,
+        bool? drawCursorOverride = null)
     {
         string fmt = baseCfg.Format;
         if (!string.IsNullOrWhiteSpace(formatOverride))
@@ -96,8 +113,91 @@ public static class ScreenCapture
             MaxDimension = maxDim,
             ScaleDownAfterMaxSize = baseCfg.ScaleDownAfterMaxSize,
             DiscardBelowPixelCount = baseCfg.DiscardBelowPixelCount,
-            CaptureTimeout = baseCfg.CaptureTimeout
+            CaptureTimeout = baseCfg.CaptureTimeout,
+            DrawCursor = drawCursorOverride ?? baseCfg.DrawCursor
         };
+    }
+
+    internal static string ResolveRequestedCaptureBackend(string? captureBackendOverride)
+    {
+        string raw = string.IsNullOrWhiteSpace(captureBackendOverride)
+            ? OcuConfig.LoadCaptureBackend()
+            : captureBackendOverride;
+
+        if (!OcuConfig.TryNormalizeCaptureBackend(raw, out string normalized))
+        {
+            throw new CoordinateTransformException(
+                ProblemDetails.InvalidCaptureBackend(
+                    $"Invalid capture_backend '{raw}'.",
+                    allowed: ValidCaptureBackends,
+                    hint: "Use one of: auto, wgc, dxgi, print_window."));
+        }
+
+        return normalized;
+    }
+
+    internal static IReadOnlyList<string> GetAvailableWindowBackends(IntPtr hwnd)
+    {
+        var list = new List<string>(4) { "auto" };
+        if (DxgiCapture.IsSupported())
+        {
+            list.Add("dxgi");
+        }
+        if (WgcCapture.IsSupported && hwnd != IntPtr.Zero)
+        {
+            list.Add("wgc");
+        }
+        if (hwnd != IntPtr.Zero)
+        {
+            list.Add("print_window");
+        }
+        return list;
+    }
+
+    internal static IReadOnlyList<string> GetAvailableScreenBackends()
+    {
+        var list = new List<string>(2) { "auto" };
+        if (DxgiCapture.IsSupported())
+        {
+            list.Add("dxgi");
+        }
+        return list;
+    }
+
+    internal static bool TryResolveWindowProcessIdentity(IntPtr hwnd, out int pid, out long creationFileTime)
+    {
+        pid = 0;
+        creationFileTime = 0;
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd))
+        {
+            return false;
+        }
+
+        _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint rawPid);
+        if (rawPid == 0)
+        {
+            return false;
+        }
+
+        pid = unchecked((int)rawPid);
+        IntPtr hProcess = NativeMethods.OpenProcess(
+            NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION,
+            bInheritHandle: false,
+            pid);
+
+        if (hProcess != IntPtr.Zero)
+        {
+            try
+            {
+                _ = NativeMethods.GetProcessTimes(hProcess, out creationFileTime, out _, out _, out _);
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(hProcess);
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -339,14 +439,34 @@ public static class ScreenCapture
             out lease);
     }
 
-    private static (Bitmap Bitmap, string NormDisplay, List<DisplayDescriptor> Displays, Frame? RegionFrame) CaptureScreenBitmapCore(
+    private static (Bitmap Bitmap, string NormDisplay, List<DisplayDescriptor> Displays, Frame? RegionFrame, string ResolvedBackend, string? FallbackReason, int CaptureX, int CaptureY, int VirtualX, int VirtualY, int VirtualWidth, int VirtualHeight) CaptureScreenBitmapCore(
         string display,
         double? regionX,
         double? regionY,
         double? regionWidth,
         double? regionHeight,
-        bool fastNonBlocking = false)
+        bool fastNonBlocking = false,
+        string? captureBackendOverride = null)
     {
+        string requestedBackend = ResolveRequestedCaptureBackend(captureBackendOverride);
+        if (requestedBackend == "print_window")
+        {
+            throw new CoordinateTransformException(
+                ProblemDetails.InvalidCaptureBackend(
+                    "capture_backend='print_window' requires a target window and cannot be used for screen-only capture.",
+                    allowed: GetAvailableScreenBackends(),
+                    hint: "Use 'auto' or 'dxgi' for screen capture."));
+        }
+
+        if (requestedBackend == "wgc")
+        {
+            throw new CoordinateTransformException(
+                ProblemDetails.UnsupportedCaptureBackend(
+                    "capture_backend='wgc' is only supported for window capture and cannot be used for screen-only capture.",
+                    allowed: GetAvailableScreenBackends(),
+                    hint: "Use 'auto' or 'dxgi' for screen capture."));
+        }
+
         ResolveScreenCaptureRect(
             display,
             regionX,
@@ -362,33 +482,69 @@ public static class ScreenCapture
             out var regionFrame,
             buildRegionFrame: true);
 
+        int virtualX = topology.VirtualWidth > 0 && topology.VirtualHeight > 0 ? topology.VirtualX : 0;
+        int virtualY = topology.VirtualWidth > 0 && topology.VirtualHeight > 0 ? topology.VirtualY : 0;
+        int virtualW = topology.VirtualWidth > 0 ? topology.VirtualWidth : NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSCREEN);
+        int virtualH = topology.VirtualHeight > 0 ? topology.VirtualHeight : NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSCREEN);
+        if (virtualW <= 0) virtualW = captureWidth;
+        if (virtualH <= 0) virtualH = captureHeight;
+
         List<DisplayDescriptor> displays = [.. topology.DisplayDescriptors];
 
         uint? dxgiTimeout = fastNonBlocking ? 0u : null;
         Bitmap? capturedBitmap = null;
-        if (!DxgiCapture.TryCaptureRegion(captureX, captureY, captureWidth, captureHeight, out capturedBitmap, dxgiTimeout) ||
-            capturedBitmap == null)
+        string resolvedBackend;
+        string? fallbackReason = null;
+
+        if (requestedBackend == "dxgi")
         {
-            capturedBitmap?.Dispose();
-            capturedBitmap = new Bitmap(captureWidth, captureHeight, PixelFormat.Format32bppArgb);
-            try
+            if (!DxgiCapture.IsSupported() ||
+                !DxgiCapture.TryCaptureRegion(captureX, captureY, captureWidth, captureHeight, out capturedBitmap, dxgiTimeout) ||
+                capturedBitmap == null)
             {
-                using var graphics = Graphics.FromImage(capturedBitmap);
-                graphics.CopyFromScreen(captureX, captureY, 0, 0, new Size(captureWidth, captureHeight), CopyPixelOperation.SourceCopy);
+                capturedBitmap?.Dispose();
+                throw new CoordinateTransformException(
+                    ProblemDetails.UnsupportedCaptureBackend(
+                        "Explicit capture_backend='dxgi' failed or is unavailable in this environment.",
+                        allowed: GetAvailableScreenBackends(),
+                        hint: "Retry with capture_backend='auto' to allow GDI fallback."));
             }
-            catch
+
+            resolvedBackend = "dxgi";
+        }
+        else
+        {
+            if (DxgiCapture.TryCaptureRegion(captureX, captureY, captureWidth, captureHeight, out capturedBitmap, dxgiTimeout) &&
+                capturedBitmap != null)
             {
-                using var graphics = Graphics.FromImage(capturedBitmap);
-                graphics.Clear(Color.Black);
+                resolvedBackend = "dxgi";
+            }
+            else
+            {
+                capturedBitmap?.Dispose();
+                capturedBitmap = new Bitmap(captureWidth, captureHeight, PixelFormat.Format32bppArgb);
+                try
+                {
+                    using var graphics = Graphics.FromImage(capturedBitmap);
+                    graphics.CopyFromScreen(captureX, captureY, 0, 0, new Size(captureWidth, captureHeight), CopyPixelOperation.SourceCopy);
+                }
+                catch
+                {
+                    using var graphics = Graphics.FromImage(capturedBitmap);
+                    graphics.Clear(Color.Black);
+                }
+
+                resolvedBackend = "gdi";
+                fallbackReason = DxgiCapture.IsSupported() ? "dxgi_capture_failed" : "dxgi_unsupported";
             }
         }
 
-        return (capturedBitmap, norm, displays, regionFrame);
+        return (capturedBitmap, norm, displays, regionFrame, resolvedBackend, fallbackReason, captureX, captureY, virtualX, virtualY, virtualW, virtualH);
     }
 
     /// <summary>
     /// Captures the full virtual desktop, a specific display, or an exact ROI sub-rectangle (allocating only the ROI size).
-    /// Applies OcuConfig image format (png/jpg) and maxDimension scaling with optional per-call overrides.
+    /// Applies OcuConfig image format (png/jpg), maxDimension scaling, capture_backend routing, and optional cursor overlay.
     /// </summary>
     public static ScreenSnapshot CaptureScreen(
         string display = "all",
@@ -398,39 +554,100 @@ public static class ScreenCapture
         double? regionHeight = null,
         string? formatOverride = null,
         int? maxDimensionOverride = null,
-        bool ensureFreshAfterFocus = false)
+        bool ensureFreshAfterFocus = false,
+        string? captureBackend = null,
+        bool? drawCursor = null,
+        bool includeCursor = true)
     {
-        var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride);
+        var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride, drawCursor);
         _ = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight);
 
         bool? freshFrameAcquired = ensureFreshAfterFocus
             ? WindowManager.EnsureFreshFrameForObservation(IntPtr.Zero, display)
             : null;
 
-        var (capturedBitmap, norm, displays, regionFrame) = CaptureScreenBitmapCore(
-            display,
-            regionX,
-            regionY,
-            regionWidth,
-            regionHeight);
+        var (capturedBitmap, norm, displays, regionFrame, resolvedBackend, fallbackReason, captureX, captureY, virtualX, virtualY, virtualW, virtualH) =
+            CaptureScreenBitmapCore(
+                display,
+                regionX,
+                regionY,
+                regionWidth,
+                regionHeight,
+                fastNonBlocking: false,
+                captureBackendOverride: captureBackend);
 
         using (capturedBitmap)
         {
-            string base64 = EncodeBitmapToBase64(capturedBitmap, cfg, out int finalWidth, out int finalHeight, out string mimeType);
-            return new ScreenSnapshot
+            Bitmap encodeSource = capturedBitmap;
+            Bitmap? cursorOverlayBitmap = null;
+            bool cursorDrawn = false;
+            try
             {
-                Display = norm,
-                MimeType = mimeType,
-                Region = regionFrame,
-                Frame = new ScreenFrame
+                if (cfg.DrawCursor)
                 {
-                    Width = finalWidth,
-                    Height = finalHeight,
-                    Base64 = base64
-                },
-                Displays = displays,
-                FreshFrameAcquired = freshFrameAcquired
-            };
+                    cursorOverlayBitmap = CursorService.CopyAndDrawCursorOverlay(
+                        capturedBitmap,
+                        captureX,
+                        captureY,
+                        out cursorDrawn);
+                    encodeSource = cursorOverlayBitmap;
+                }
+
+                int capW = encodeSource.Width;
+                int capH = encodeSource.Height;
+                string base64 = EncodeBitmapToBase64(encodeSource, cfg, out int finalWidth, out int finalHeight, out string mimeType);
+                var (scaleX, scaleY) = CoordinateTransform.ComputeScale(capW, capH, finalWidth, finalHeight);
+
+                var basis = new CaptureCoordinateBasis(
+                    BaseSpace: "screen",
+                    RegionOffsetX: captureX - virtualX,
+                    RegionOffsetY: captureY - virtualY,
+                    CaptureWidth: capW,
+                    CaptureHeight: capH,
+                    ImageWidth: finalWidth,
+                    ImageHeight: finalHeight,
+                    BasisContainerWidth: virtualW,
+                    BasisContainerHeight: virtualH);
+                CoordinateTransform.RecordScreenBasis(basis);
+
+                CursorState? cursorState = includeCursor
+                    ? CursorService.GetCursorState(
+                        coordinateSpace: "screen",
+                        targetWindowBounds: null,
+                        targetClientBounds: null,
+                        basis: basis,
+                        drawn: cursorDrawn)
+                    : null;
+
+                return new ScreenSnapshot
+                {
+                    Display = norm,
+                    MimeType = mimeType,
+                    Region = regionFrame,
+                    Frame = new ScreenFrame
+                    {
+                        Width = finalWidth,
+                        Height = finalHeight,
+                        Base64 = base64
+                    },
+                    Displays = displays,
+                    FreshFrameAcquired = freshFrameAcquired,
+                    CaptureWidth = capW,
+                    CaptureHeight = capH,
+                    ImageWidth = finalWidth,
+                    ImageHeight = finalHeight,
+                    ScaleX = scaleX,
+                    ScaleY = scaleY,
+                    CaptureBackend = resolvedBackend,
+                    CaptureBackendFallbackReason = fallbackReason,
+                    Cursor = cursorState,
+                    CursorDrawn = cursorDrawn
+                };
+            }
+            finally
+            {
+                cursorOverlayBitmap?.Dispose();
+            }
         }
     }
 
@@ -449,24 +666,113 @@ public static class ScreenCapture
         double? regionHeight = null,
         string? formatOverride = null,
         int? maxDimensionOverride = null,
-        bool ensureFreshAfterFocus = false)
+        bool ensureFreshAfterFocus = false) =>
+        CaptureScreenRawBytes(
+            display,
+            out finalWidth,
+            out finalHeight,
+            out mimeType,
+            out _,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            formatOverride,
+            maxDimensionOverride,
+            ensureFreshAfterFocus,
+            captureBackend: null,
+            drawCursor: null);
+
+    public static byte[] CaptureScreenRawBytes(
+        string display,
+        out int finalWidth,
+        out int finalHeight,
+        out string mimeType,
+        out ScreenCaptureMetadata metadata,
+        double? regionX = null,
+        double? regionY = null,
+        double? regionWidth = null,
+        double? regionHeight = null,
+        string? formatOverride = null,
+        int? maxDimensionOverride = null,
+        bool ensureFreshAfterFocus = false,
+        string? captureBackend = null,
+        bool? drawCursor = null)
     {
-        var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride);
+        var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride, drawCursor);
         _ = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight);
         if (ensureFreshAfterFocus)
         {
             _ = WindowManager.EnsureFreshFrameForObservation(IntPtr.Zero, display);
         }
-        var (capturedBitmap, _, _, _) = CaptureScreenBitmapCore(
-            display,
-            regionX,
-            regionY,
-            regionWidth,
-            regionHeight);
+
+        var (capturedBitmap, _, _, _, resolvedBackend, fallbackReason, captureX, captureY, virtualX, virtualY, virtualW, virtualH) =
+            CaptureScreenBitmapCore(
+                display,
+                regionX,
+                regionY,
+                regionWidth,
+                regionHeight,
+                fastNonBlocking: false,
+                captureBackendOverride: captureBackend);
 
         using (capturedBitmap)
         {
-            return EncodeBitmapToBytes(capturedBitmap, cfg, out finalWidth, out finalHeight, out mimeType);
+            Bitmap encodeSource = capturedBitmap;
+            Bitmap? cursorOverlayBitmap = null;
+            bool cursorDrawn = false;
+            try
+            {
+                if (cfg.DrawCursor)
+                {
+                    cursorOverlayBitmap = CursorService.CopyAndDrawCursorOverlay(
+                        capturedBitmap,
+                        captureX,
+                        captureY,
+                        out cursorDrawn);
+                    encodeSource = cursorOverlayBitmap;
+                }
+
+                int capW = encodeSource.Width;
+                int capH = encodeSource.Height;
+                byte[] bytes = EncodeBitmapToBytes(encodeSource, cfg, out finalWidth, out finalHeight, out mimeType);
+                var (scaleX, scaleY) = CoordinateTransform.ComputeScale(capW, capH, finalWidth, finalHeight);
+
+                int postClampOffsetX = captureX - virtualX;
+                int postClampOffsetY = captureY - virtualY;
+                var basis = new CaptureCoordinateBasis(
+                    BaseSpace: "screen",
+                    RegionOffsetX: postClampOffsetX,
+                    RegionOffsetY: postClampOffsetY,
+                    CaptureWidth: capW,
+                    CaptureHeight: capH,
+                    ImageWidth: finalWidth,
+                    ImageHeight: finalHeight,
+                    BasisContainerWidth: virtualW,
+                    BasisContainerHeight: virtualH);
+                CoordinateTransform.RecordScreenBasis(basis);
+
+                metadata = new ScreenCaptureMetadata(
+                    CaptureWidth: capW,
+                    CaptureHeight: capH,
+                    ImageWidth: finalWidth,
+                    ImageHeight: finalHeight,
+                    ScaleX: scaleX,
+                    ScaleY: scaleY,
+                    CaptureBackend: resolvedBackend,
+                    CaptureBackendFallbackReason: fallbackReason,
+                    CursorDrawn: cursorDrawn,
+                    PostClampRegionOffsetX: postClampOffsetX,
+                    PostClampRegionOffsetY: postClampOffsetY,
+                    OriginX: captureX,
+                    OriginY: captureY);
+
+                return bytes;
+            }
+            finally
+            {
+                cursorOverlayBitmap?.Dispose();
+            }
         }
     }
 
@@ -487,7 +793,7 @@ public static class ScreenCapture
         double? regionHeight = null,
         bool fastNonBlocking = false)
     {
-        var (capturedBitmap, _, _, _) = CaptureScreenBitmapCore(display, regionX, regionY, regionWidth, regionHeight, fastNonBlocking);
+        var (capturedBitmap, _, _, _, _, _, _, _, _, _, _, _) = CaptureScreenBitmapCore(display, regionX, regionY, regionWidth, regionHeight, fastNonBlocking);
         return capturedBitmap;
     }
 
@@ -550,6 +856,39 @@ public static class ScreenCapture
             formatOverride,
             maxDimensionOverride,
             clientOnly);
+
+        return bytes != null ? Convert.ToBase64String(bytes) : null;
+    }
+
+    public static string? CaptureWindowImageBase64(
+        Frame? bounds,
+        IntPtr hwnd,
+        out string mimeType,
+        out ScreenCaptureMetadata metadata,
+        double? regionX = null,
+        double? regionY = null,
+        double? regionWidth = null,
+        double? regionHeight = null,
+        string? formatOverride = null,
+        int? maxDimensionOverride = null,
+        bool clientOnly = false,
+        string? captureBackend = null,
+        bool? drawCursor = null)
+    {
+        byte[]? bytes = CaptureWindowImageBytes(
+            bounds,
+            hwnd,
+            out mimeType,
+            out metadata,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            formatOverride,
+            maxDimensionOverride,
+            clientOnly,
+            captureBackend,
+            drawCursor);
 
         return bytes != null ? Convert.ToBase64String(bytes) : null;
     }
@@ -677,6 +1016,462 @@ public static class ScreenCapture
         return true;
     }
 
+    private static bool TryCapturePrintWindowRegion(
+        IntPtr hwnd,
+        int fullWinWidth,
+        int fullWinHeight,
+        int pwCropX,
+        int pwCropY,
+        int roiW,
+        int roiH,
+        out Bitmap? resultBitmap)
+    {
+        resultBitmap = null;
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd) || fullWinWidth <= 0 || fullWinHeight <= 0)
+        {
+            return false;
+        }
+
+        if (pwCropX < 0 || pwCropY < 0 || pwCropX >= fullWinWidth || pwCropY >= fullWinHeight)
+        {
+            return false;
+        }
+
+        int clampedW = Math.Min(roiW, fullWinWidth - pwCropX);
+        int clampedH = Math.Min(roiH, fullWinHeight - pwCropY);
+        if (clampedW <= 0 || clampedH <= 0)
+        {
+            return false;
+        }
+
+        bool isFullWindow = pwCropX == 0 && pwCropY == 0 && clampedW == fullWinWidth && clampedH == fullWinHeight;
+        var fullWindowBmp = new Bitmap(fullWinWidth, fullWinHeight, PixelFormat.Format32bppArgb);
+        bool pwOk = false;
+        try
+        {
+            using (var g = Graphics.FromImage(fullWindowBmp))
+            {
+                IntPtr hdc = g.GetHdc();
+                try
+                {
+                    pwOk = NativeMethods.PrintWindow(hwnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
+                }
+                finally
+                {
+                    g.ReleaseHdc(hdc);
+                }
+            }
+
+            if (!pwOk || !HasNonBlackContent(fullWindowBmp))
+            {
+                fullWindowBmp.Dispose();
+                return false;
+            }
+
+            if (isFullWindow)
+            {
+                resultBitmap = fullWindowBmp;
+                return true;
+            }
+
+            Bitmap cropped = fullWindowBmp.Clone(
+                new Rectangle(pwCropX, pwCropY, clampedW, clampedH),
+                PixelFormat.Format32bppArgb);
+            fullWindowBmp.Dispose();
+            resultBitmap = cropped;
+            return true;
+        }
+        catch
+        {
+            fullWindowBmp.Dispose();
+            return false;
+        }
+    }
+
+    private static bool TryCaptureGdiRegion(int screenX, int screenY, int width, int height, out Bitmap? bitmap)
+    {
+        bitmap = null;
+        if (width <= 0 || height <= 0)
+        {
+            return false;
+        }
+
+        var gdiBmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        try
+        {
+            using var g = Graphics.FromImage(gdiBmp);
+            g.CopyFromScreen(screenX, screenY, 0, 0, new Size(width, height), CopyPixelOperation.SourceCopy);
+            bitmap = gdiBmp;
+            return true;
+        }
+        catch
+        {
+            gdiBmp.Dispose();
+            return false;
+        }
+    }
+
+    private static Bitmap? CaptureWindowRawBitmapCore(
+        Frame? bounds,
+        IntPtr hwnd,
+        double? regionX,
+        double? regionY,
+        double? regionWidth,
+        double? regionHeight,
+        bool clientOnly,
+        int discardBelowPixelCount,
+        bool fastNonBlocking,
+        string? captureBackendOverride,
+        out string resolvedBackend,
+        out string? fallbackReason,
+        out int originX,
+        out int originY,
+        out int postClampOffsetX,
+        out int postClampOffsetY,
+        out int baseContainerWidth,
+        out int baseContainerHeight)
+    {
+        resolvedBackend = "gdi";
+        fallbackReason = null;
+        originX = 0;
+        originY = 0;
+        postClampOffsetX = 0;
+        postClampOffsetY = 0;
+        baseContainerWidth = 0;
+        baseContainerHeight = 0;
+
+        bool hasRegion = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight, "region_");
+        string requestedBackend = ResolveRequestedCaptureBackend(captureBackendOverride);
+
+        if (hwnd != IntPtr.Zero && !NativeMethods.IsWindow(hwnd))
+        {
+            if (requestedBackend != "auto")
+            {
+                throw new CoordinateTransformException(
+                    ProblemDetails.UnsupportedCaptureBackend(
+                        $"Target window handle is invalid for explicit capture_backend='{requestedBackend}'.",
+                        allowed: GetAvailableWindowBackends(hwnd)));
+            }
+            return null;
+        }
+
+        if (hwnd != IntPtr.Zero && NativeMethods.IsIconic(hwnd))
+        {
+            if (requestedBackend != "auto")
+            {
+                throw new CoordinateTransformException(ProblemDetails.WindowMinimized());
+            }
+            return null;
+        }
+
+        int fullWinX;
+        int fullWinY;
+        int fullWinWidth;
+        int fullWinHeight;
+        int baseScreenX;
+        int baseScreenY;
+        int baseWidth;
+        int baseHeight;
+        int pwOffsetX = 0;
+        int pwOffsetY = 0;
+
+        if (clientOnly)
+        {
+            if (hwnd == IntPtr.Zero ||
+                !NativeMethods.IsWindow(hwnd) ||
+                !NativeMethods.IsWindowVisible(hwnd) ||
+                !NativeMethods.TryGetWindowScreenRect(hwnd, out var fullWinRect))
+            {
+                if (requestedBackend != "auto")
+                {
+                    if (hwnd != IntPtr.Zero && NativeMethods.IsIconic(hwnd))
+                    {
+                        throw new CoordinateTransformException(ProblemDetails.WindowMinimized());
+                    }
+                    throw new CoordinateTransformException(
+                        ProblemDetails.UnsupportedCaptureBackend(
+                            $"Target window is not capturable for explicit capture_backend='{requestedBackend}'.",
+                            allowed: GetAvailableWindowBackends(hwnd)));
+                }
+                return null;
+            }
+
+            var clientBounds = WindowManager.GetClientScreenBounds(hwnd);
+            if (clientBounds == null || clientBounds.Width < 1 || clientBounds.Height < 1)
+            {
+                if (requestedBackend != "auto")
+                {
+                    if (NativeMethods.IsIconic(hwnd))
+                    {
+                        throw new CoordinateTransformException(ProblemDetails.WindowMinimized());
+                    }
+                    throw new CoordinateTransformException(
+                        ProblemDetails.UnsupportedCaptureBackend(
+                            $"Target window client bounds are unavailable for explicit capture_backend='{requestedBackend}'.",
+                            allowed: GetAvailableWindowBackends(hwnd)));
+                }
+                return null;
+            }
+
+            fullWinX = fullWinRect.Left;
+            fullWinY = fullWinRect.Top;
+            fullWinWidth = fullWinRect.Right - fullWinRect.Left;
+            fullWinHeight = fullWinRect.Bottom - fullWinRect.Top;
+
+            baseScreenX = (int)Math.Round(clientBounds.X);
+            baseScreenY = (int)Math.Round(clientBounds.Y);
+            baseWidth = (int)Math.Round(clientBounds.Width);
+            baseHeight = (int)Math.Round(clientBounds.Height);
+
+            pwOffsetX = Math.Max(0, baseScreenX - fullWinX);
+            pwOffsetY = Math.Max(0, baseScreenY - fullWinY);
+        }
+        else
+        {
+            if (bounds == null || bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                if (requestedBackend != "auto")
+                {
+                    if (hwnd != IntPtr.Zero && NativeMethods.IsIconic(hwnd))
+                    {
+                        throw new CoordinateTransformException(ProblemDetails.WindowMinimized());
+                    }
+                    throw new CoordinateTransformException(
+                        ProblemDetails.UnsupportedCaptureBackend(
+                            $"Target window bounds are unavailable for explicit capture_backend='{requestedBackend}'.",
+                            allowed: GetAvailableWindowBackends(hwnd)));
+                }
+                return null;
+            }
+
+            fullWinX = (int)Math.Round(bounds.X);
+            fullWinY = (int)Math.Round(bounds.Y);
+            fullWinWidth = (int)Math.Round(bounds.Width);
+            fullWinHeight = (int)Math.Round(bounds.Height);
+
+            baseScreenX = fullWinX;
+            baseScreenY = fullWinY;
+            baseWidth = fullWinWidth;
+            baseHeight = fullWinHeight;
+        }
+
+        if (fullWinWidth <= 0 || fullWinHeight <= 0 || baseWidth <= 0 || baseHeight <= 0)
+        {
+            return null;
+        }
+
+        if (!hasRegion && discardBelowPixelCount > 0 && (fullWinWidth * fullWinHeight) < discardBelowPixelCount)
+        {
+            return null;
+        }
+
+        baseContainerWidth = baseWidth;
+        baseContainerHeight = baseHeight;
+
+        int relX = hasRegion ? (int)Math.Round(regionX!.Value) : 0;
+        int relY = hasRegion ? (int)Math.Round(regionY!.Value) : 0;
+        int roiW = hasRegion ? Math.Clamp((int)Math.Round(regionWidth!.Value), 1, 16384) : baseWidth;
+        int roiH = hasRegion ? Math.Clamp((int)Math.Round(regionHeight!.Value), 1, 16384) : baseHeight;
+        int roiScreenX = baseScreenX + relX;
+        int roiScreenY = baseScreenY + relY;
+        int pwCropX = pwOffsetX + relX;
+        int pwCropY = pwOffsetY + relY;
+
+        postClampOffsetX = relX;
+        postClampOffsetY = relY;
+        originX = roiScreenX;
+        originY = roiScreenY;
+
+        uint? dxgiTimeout = fastNonBlocking ? 0u : null;
+        uint wgcTimeoutMs = fastNonBlocking ? 50u : 250u;
+
+        if (requestedBackend == "wgc")
+        {
+            if (hwnd == IntPtr.Zero)
+            {
+                throw new CoordinateTransformException(
+                    ProblemDetails.UnsupportedCaptureBackend(
+                        "Explicit capture_backend='wgc' requires a target window handle.",
+                        allowed: GetAvailableWindowBackends(hwnd)));
+            }
+            if (!WgcCapture.IsSupported)
+            {
+                throw new CoordinateTransformException(
+                    ProblemDetails.UnsupportedCaptureBackend(
+                        "Explicit capture_backend='wgc' is not supported or disabled in this environment.",
+                        allowed: GetAvailableWindowBackends(hwnd)));
+            }
+
+            if (WgcCapture.TryCaptureWindowBitmap(hwnd, roiScreenX, roiScreenY, roiW, roiH, out Bitmap? wgcBmp, out WgcCaptureStatus wgcStatus, wgcTimeoutMs) &&
+                wgcBmp != null)
+            {
+                resolvedBackend = "wgc";
+                fallbackReason = null;
+                return wgcBmp;
+            }
+
+            if (wgcStatus == WgcCaptureStatus.WindowMinimized || NativeMethods.IsIconic(hwnd))
+            {
+                throw new CoordinateTransformException(ProblemDetails.WindowMinimized());
+            }
+
+            throw new CoordinateTransformException(
+                ProblemDetails.UnsupportedCaptureBackend(
+                    $"Explicit capture_backend='wgc' failed with status '{wgcStatus}'.",
+                    allowed: GetAvailableWindowBackends(hwnd)));
+        }
+
+        if (requestedBackend == "dxgi")
+        {
+            if (!DxgiCapture.IsSupported())
+            {
+                throw new CoordinateTransformException(
+                    ProblemDetails.UnsupportedCaptureBackend(
+                        "Explicit capture_backend='dxgi' is not supported or disabled in this environment.",
+                        allowed: GetAvailableWindowBackends(hwnd)));
+            }
+
+            if (DxgiCapture.TryCaptureRegion(roiScreenX, roiScreenY, roiW, roiH, out Bitmap? dxgiBmp, dxgiTimeout) &&
+                dxgiBmp != null)
+            {
+                resolvedBackend = "dxgi";
+                fallbackReason = null;
+                return dxgiBmp;
+            }
+
+            throw new CoordinateTransformException(
+                ProblemDetails.UnsupportedCaptureBackend(
+                    "Explicit capture_backend='dxgi' failed to capture the requested window region.",
+                    allowed: GetAvailableWindowBackends(hwnd)));
+        }
+
+        if (requestedBackend == "print_window")
+        {
+            if (hwnd == IntPtr.Zero)
+            {
+                throw new CoordinateTransformException(
+                    ProblemDetails.InvalidCaptureBackend(
+                        "capture_backend='print_window' requires a target window handle.",
+                        allowed: GetAvailableScreenBackends()));
+            }
+
+            if (TryCapturePrintWindowRegion(hwnd, fullWinWidth, fullWinHeight, pwCropX, pwCropY, roiW, roiH, out Bitmap? pwBmp) &&
+                pwBmp != null)
+            {
+                resolvedBackend = "print_window";
+                fallbackReason = null;
+                return pwBmp;
+            }
+
+            throw new CoordinateTransformException(
+                ProblemDetails.UnsupportedCaptureBackend(
+                    "Explicit capture_backend='print_window' failed or produced a blank frame.",
+                    allowed: GetAvailableWindowBackends(hwnd)));
+        }
+
+        // Auto routing:
+        // Unoccluded & non-cloaked -> dxgi -> wgc -> print_window -> gdi
+        // Occluded or cloaked      -> wgc -> print_window -> dxgi -> gdi
+        var roiRect = new NativeMethods.RECT
+        {
+            Left = roiScreenX,
+            Top = roiScreenY,
+            Right = roiScreenX + roiW,
+            Bottom = roiScreenY + roiH
+        };
+        bool isCloaked = hwnd != IntPtr.Zero && WindowManager.IsWindowCloaked(hwnd);
+        bool isUnoccluded = WindowManager.IsRectUnoccludedInZOrder(hwnd, roiRect) && !isCloaked;
+
+        if (isUnoccluded)
+        {
+            // 1. DXGI (primary for unoccluded)
+            if (DxgiCapture.TryCaptureRegion(roiScreenX, roiScreenY, roiW, roiH, out Bitmap? dxgiBmp, dxgiTimeout) &&
+                dxgiBmp != null)
+            {
+                resolvedBackend = "dxgi";
+                fallbackReason = null;
+                return dxgiBmp;
+            }
+
+            // 2. WGC
+            if (hwnd != IntPtr.Zero && WgcCapture.IsSupported &&
+                WgcCapture.TryCaptureWindowBitmap(hwnd, roiScreenX, roiScreenY, roiW, roiH, out Bitmap? wgcBmp, out _, wgcTimeoutMs) &&
+                wgcBmp != null)
+            {
+                resolvedBackend = "wgc";
+                fallbackReason = DxgiCapture.IsSupported() ? "dxgi_capture_failed" : "dxgi_unsupported";
+                return wgcBmp;
+            }
+
+            // 3. PrintWindow
+            if (hwnd != IntPtr.Zero &&
+                TryCapturePrintWindowRegion(hwnd, fullWinWidth, fullWinHeight, pwCropX, pwCropY, roiW, roiH, out Bitmap? pwBmp) &&
+                pwBmp != null)
+            {
+                resolvedBackend = "print_window";
+                fallbackReason = "dxgi_and_wgc_failed";
+                return pwBmp;
+            }
+
+            // 4. GDI fallback
+            if (TryCaptureGdiRegion(roiScreenX, roiScreenY, roiW, roiH, out Bitmap? gdiBmp) && gdiBmp != null)
+            {
+                resolvedBackend = "gdi";
+                fallbackReason = "dxgi_wgc_print_window_failed";
+                return gdiBmp;
+            }
+
+            return null;
+        }
+        else
+        {
+            // 1. WGC (primary for occluded/cloaked windows)
+            WgcCaptureStatus wgcStatus = WgcCaptureStatus.Unsupported;
+            if (hwnd != IntPtr.Zero && WgcCapture.IsSupported &&
+                WgcCapture.TryCaptureWindowBitmap(hwnd, roiScreenX, roiScreenY, roiW, roiH, out Bitmap? wgcBmp, out wgcStatus, wgcTimeoutMs) &&
+                wgcBmp != null)
+            {
+                resolvedBackend = "wgc";
+                fallbackReason = null;
+                return wgcBmp;
+            }
+
+            string wgcMissReason = !WgcCapture.IsSupported
+                ? "wgc_unsupported"
+                : $"wgc_{wgcStatus.ToString().ToLowerInvariant()}";
+
+            // 2. PrintWindow
+            if (hwnd != IntPtr.Zero &&
+                TryCapturePrintWindowRegion(hwnd, fullWinWidth, fullWinHeight, pwCropX, pwCropY, roiW, roiH, out Bitmap? pwBmp) &&
+                pwBmp != null)
+            {
+                resolvedBackend = "print_window";
+                fallbackReason = wgcMissReason;
+                return pwBmp;
+            }
+
+            // 3. DXGI (only if not cloaked)
+            if (!isCloaked &&
+                DxgiCapture.TryCaptureRegion(roiScreenX, roiScreenY, roiW, roiH, out Bitmap? dxgiBmp, dxgiTimeout) &&
+                dxgiBmp != null)
+            {
+                resolvedBackend = "dxgi";
+                fallbackReason = $"{wgcMissReason}_and_print_window_failed";
+                return dxgiBmp;
+            }
+
+            // 4. GDI fallback
+            if (TryCaptureGdiRegion(roiScreenX, roiScreenY, roiW, roiH, out Bitmap? gdiBmp) && gdiBmp != null)
+            {
+                resolvedBackend = "gdi";
+                fallbackReason = $"{wgcMissReason}_print_window_dxgi_failed";
+                return gdiBmp;
+            }
+
+            return null;
+        }
+    }
+
     /// <summary>
     /// Captures full window, client-only canvas, or window/client-relative ROI directly into an unencoded Format32bppArgb Bitmap.
     /// </summary>
@@ -689,264 +1484,75 @@ public static class ScreenCapture
         double? regionHeight = null,
         bool clientOnly = false,
         int discardBelowPixelCount = 0,
-        bool fastNonBlocking = false)
+        bool fastNonBlocking = false) =>
+        CaptureWindowRawBitmap(
+            bounds,
+            hwnd,
+            out _,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            clientOnly,
+            discardBelowPixelCount,
+            fastNonBlocking,
+            captureBackend: null);
+
+    public static Bitmap? CaptureWindowRawBitmap(
+        Frame? bounds,
+        IntPtr hwnd,
+        out ScreenCaptureMetadata metadata,
+        double? regionX = null,
+        double? regionY = null,
+        double? regionWidth = null,
+        double? regionHeight = null,
+        bool clientOnly = false,
+        int discardBelowPixelCount = 0,
+        bool fastNonBlocking = false,
+        string? captureBackend = null)
     {
-        bool hasRegion = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight, "region_");
+        metadata = default;
+        Bitmap? bmp = CaptureWindowRawBitmapCore(
+            bounds,
+            hwnd,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            clientOnly,
+            discardBelowPixelCount,
+            fastNonBlocking,
+            captureBackend,
+            out string resolvedBackend,
+            out string? fallbackReason,
+            out int originX,
+            out int originY,
+            out int postClampOffsetX,
+            out int postClampOffsetY,
+            out _,
+            out _);
 
-        if (hwnd != IntPtr.Zero && (!NativeMethods.IsWindow(hwnd) || NativeMethods.IsIconic(hwnd)))
+        if (bmp == null)
         {
             return null;
         }
 
-        try
-        {
-            int fullWinX;
-            int fullWinY;
-            int fullWinWidth;
-            int fullWinHeight;
-            int baseScreenX;
-            int baseScreenY;
-            int baseWidth;
-            int baseHeight;
-            int pwOffsetX = 0;
-            int pwOffsetY = 0;
+        metadata = new ScreenCaptureMetadata(
+            CaptureWidth: bmp.Width,
+            CaptureHeight: bmp.Height,
+            ImageWidth: bmp.Width,
+            ImageHeight: bmp.Height,
+            ScaleX: 1.0,
+            ScaleY: 1.0,
+            CaptureBackend: resolvedBackend,
+            CaptureBackendFallbackReason: fallbackReason,
+            CursorDrawn: false,
+            PostClampRegionOffsetX: postClampOffsetX,
+            PostClampRegionOffsetY: postClampOffsetY,
+            OriginX: originX,
+            OriginY: originY);
 
-            if (clientOnly)
-            {
-                if (hwnd == IntPtr.Zero || !NativeMethods.IsCapturableWindow(hwnd, out var fullWinBounds) || fullWinBounds == null)
-                {
-                    return null;
-                }
-
-                var clientBounds = WindowManager.GetClientScreenBounds(hwnd);
-                if (clientBounds == null || clientBounds.Width < 1 || clientBounds.Height < 1)
-                {
-                    return null;
-                }
-
-                fullWinX = (int)Math.Round(fullWinBounds.X);
-                fullWinY = (int)Math.Round(fullWinBounds.Y);
-                fullWinWidth = (int)Math.Round(fullWinBounds.Width);
-                fullWinHeight = (int)Math.Round(fullWinBounds.Height);
-
-                baseScreenX = (int)Math.Round(clientBounds.X);
-                baseScreenY = (int)Math.Round(clientBounds.Y);
-                baseWidth = (int)Math.Round(clientBounds.Width);
-                baseHeight = (int)Math.Round(clientBounds.Height);
-
-                pwOffsetX = Math.Max(0, baseScreenX - fullWinX);
-                pwOffsetY = Math.Max(0, baseScreenY - fullWinY);
-            }
-            else
-            {
-                if (bounds == null || bounds.Width <= 0 || bounds.Height <= 0)
-                {
-                    return null;
-                }
-
-                fullWinX = (int)Math.Round(bounds.X);
-                fullWinY = (int)Math.Round(bounds.Y);
-                fullWinWidth = (int)Math.Round(bounds.Width);
-                fullWinHeight = (int)Math.Round(bounds.Height);
-
-                baseScreenX = fullWinX;
-                baseScreenY = fullWinY;
-                baseWidth = fullWinWidth;
-                baseHeight = fullWinHeight;
-            }
-
-            if (fullWinWidth <= 0 || fullWinHeight <= 0 || baseWidth <= 0 || baseHeight <= 0)
-            {
-                return null;
-            }
-
-            if (!hasRegion && discardBelowPixelCount > 0 && (fullWinWidth * fullWinHeight) < discardBelowPixelCount)
-            {
-                return null;
-            }
-
-            if (hasRegion || clientOnly)
-            {
-                int relX = hasRegion ? (int)Math.Round(regionX!.Value) : 0;
-                int relY = hasRegion ? (int)Math.Round(regionY!.Value) : 0;
-                int roiW = hasRegion ? Math.Clamp((int)Math.Round(regionWidth!.Value), 1, 16384) : baseWidth;
-                int roiH = hasRegion ? Math.Clamp((int)Math.Round(regionHeight!.Value), 1, 16384) : baseHeight;
-                int roiScreenX = baseScreenX + relX;
-                int roiScreenY = baseScreenY + relY;
-
-                bool isDirectlyVisible = IsRectUnoccludedInZOrder(
-                    hwnd,
-                    roiScreenX,
-                    roiScreenY,
-                    roiScreenX + roiW,
-                    roiScreenY + roiH);
-                uint? dxgiTimeout = fastNonBlocking ? 0u : null;
-
-                // Fast path for foreground or unoccluded game windows: sub-millisecond DXGI / BitBlt slice without DWM PrintWindow RPC flood
-                if ((hasRegion || fastNonBlocking) &&
-                    isDirectlyVisible &&
-                    (hwnd == IntPtr.Zero || !NativeMethods.IsCloaked(hwnd)))
-                {
-                    if (DxgiCapture.TryCaptureRegion(roiScreenX, roiScreenY, roiW, roiH, out Bitmap? fgDxgiRoi, dxgiTimeout) &&
-                        fgDxgiRoi != null)
-                    {
-                        return fgDxgiRoi;
-                    }
-
-                    if (fastNonBlocking)
-                    {
-                        var fastGdiRoi = new Bitmap(roiW, roiH, PixelFormat.Format32bppArgb);
-                        try
-                        {
-                            using var fgG = Graphics.FromImage(fastGdiRoi);
-                            fgG.CopyFromScreen(roiScreenX, roiScreenY, 0, 0, new Size(roiW, roiH), CopyPixelOperation.SourceCopy);
-                            return fastGdiRoi;
-                        }
-                        catch
-                        {
-                            fastGdiRoi.Dispose();
-                        }
-                    }
-                }
-
-                // Stage 1: PrintWindow always renders from fullWindowRect origin (including title bar & DWM border),
-                // so crop by (pwOffsetX + relX, pwOffsetY + relY) for pixel-exact client/ROI output even when occluded.
-                int pwCropX = pwOffsetX + relX;
-                int pwCropY = pwOffsetY + relY;
-                if (hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd) &&
-                    pwCropX >= 0 && pwCropY >= 0 && pwCropX < fullWinWidth && pwCropY < fullWinHeight)
-                {
-                    int clampedW = Math.Min(roiW, fullWinWidth - pwCropX);
-                    int clampedH = Math.Min(roiH, fullWinHeight - pwCropY);
-                    if (clampedW > 0 && clampedH > 0)
-                    {
-                        using var fullWindowBmp = new Bitmap(fullWinWidth, fullWinHeight, PixelFormat.Format32bppArgb);
-                        bool pwOk = false;
-                        try
-                        {
-                            using var g = Graphics.FromImage(fullWindowBmp);
-                            IntPtr hdc = g.GetHdc();
-                            try
-                            {
-                                pwOk = NativeMethods.PrintWindow(hwnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
-                            }
-                            finally
-                            {
-                                g.ReleaseHdc(hdc);
-                            }
-                        }
-                        catch
-                        {
-                            pwOk = false;
-                        }
-
-                        if (pwOk && HasNonBlackContent(fullWindowBmp))
-                        {
-                            return fullWindowBmp.Clone(
-                                new Rectangle(pwCropX, pwCropY, clampedW, clampedH),
-                                PixelFormat.Format32bppArgb);
-                        }
-                    }
-                }
-
-                // Stage 2: DXGI Desktop Duplication slice at exact client/ROI screen coordinates
-                if ((hwnd == IntPtr.Zero || !NativeMethods.IsCloaked(hwnd)) &&
-                    DxgiCapture.TryCaptureRegion(roiScreenX, roiScreenY, roiW, roiH, out Bitmap? bgDxgiRoi, dxgiTimeout) &&
-                    bgDxgiRoi != null)
-                {
-                    return bgDxgiRoi;
-                }
-
-                // Stage 3: GDI CopyFromScreen fallback
-                var gdiRoi = new Bitmap(roiW, roiH, PixelFormat.Format32bppArgb);
-                try
-                {
-                    using var g = Graphics.FromImage(gdiRoi);
-                    g.CopyFromScreen(roiScreenX, roiScreenY, 0, 0, new Size(roiW, roiH), CopyPixelOperation.SourceCopy);
-                    return gdiRoi;
-                }
-                catch
-                {
-                    gdiRoi.Dispose();
-                    return null;
-                }
-            }
-
-            Bitmap workingBitmap = new(fullWinWidth, fullWinHeight, PixelFormat.Format32bppArgb);
-            bool captured = false;
-
-            try
-            {
-                if (hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd))
-                {
-                    try
-                    {
-                        bool pwOk;
-                        using (var graphics = Graphics.FromImage(workingBitmap))
-                        {
-                            IntPtr hdc = graphics.GetHdc();
-                            try
-                            {
-                                pwOk = NativeMethods.PrintWindow(hwnd, hdc, NativeMethods.PW_RENDERFULLCONTENT);
-                            }
-                            finally
-                            {
-                                graphics.ReleaseHdc(hdc);
-                            }
-                        }
-
-                        captured = pwOk && HasNonBlackContent(workingBitmap);
-                    }
-                    catch
-                    {
-                        captured = false;
-                    }
-                }
-
-                if (!captured &&
-                    (hwnd == IntPtr.Zero || (!NativeMethods.IsCloaked(hwnd) && NativeMethods.IntersectsVirtualScreen(bounds!))))
-                {
-                    uint? fullDxgiTimeout = fastNonBlocking ? 0u : null;
-                    if (DxgiCapture.TryCaptureRegion(fullWinX, fullWinY, fullWinWidth, fullWinHeight, out Bitmap? dxgiBitmap, fullDxgiTimeout) && dxgiBitmap != null)
-                    {
-                        workingBitmap.Dispose();
-                        workingBitmap = dxgiBitmap;
-                        captured = true;
-                    }
-                }
-
-                if (!captured)
-                {
-                    try
-                    {
-                        using var graphics = Graphics.FromImage(workingBitmap);
-                        graphics.CopyFromScreen(fullWinX, fullWinY, 0, 0, new Size(fullWinWidth, fullWinHeight), CopyPixelOperation.SourceCopy);
-                        captured = true;
-                    }
-                    catch
-                    {
-                        captured = false;
-                    }
-                }
-
-                if (!captured)
-                {
-                    workingBitmap.Dispose();
-                    return null;
-                }
-
-                return workingBitmap;
-            }
-            catch
-            {
-                workingBitmap.Dispose();
-                return null;
-            }
-        }
-        catch
-        {
-            return null;
-        }
+        return bmp;
     }
 
     /// <summary>
@@ -962,14 +1568,44 @@ public static class ScreenCapture
         double? regionHeight = null,
         string? formatOverride = null,
         int? maxDimensionOverride = null,
-        bool clientOnly = false)
+        bool clientOnly = false) =>
+        CaptureWindowImageBytes(
+            bounds,
+            hwnd,
+            out mimeType,
+            out _,
+            regionX,
+            regionY,
+            regionWidth,
+            regionHeight,
+            formatOverride,
+            maxDimensionOverride,
+            clientOnly,
+            captureBackend: null,
+            drawCursor: null);
+
+    public static byte[]? CaptureWindowImageBytes(
+        Frame? bounds,
+        IntPtr hwnd,
+        out string mimeType,
+        out ScreenCaptureMetadata metadata,
+        double? regionX = null,
+        double? regionY = null,
+        double? regionWidth = null,
+        double? regionHeight = null,
+        string? formatOverride = null,
+        int? maxDimensionOverride = null,
+        bool clientOnly = false,
+        string? captureBackend = null,
+        bool? drawCursor = null)
     {
         mimeType = "image/png";
+        metadata = default;
         _ = ValidateOptionalRegion(regionX, regionY, regionWidth, regionHeight, "region_");
-        var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride);
+        var cfg = ApplyOverrides(OcuConfig.LoadImageCaptureConfig(), formatOverride, maxDimensionOverride, drawCursor);
         mimeType = cfg.MimeType;
 
-        using Bitmap? rawBitmap = CaptureWindowRawBitmap(
+        using Bitmap? rawBitmap = CaptureWindowRawBitmapCore(
             bounds,
             hwnd,
             regionX,
@@ -977,14 +1613,79 @@ public static class ScreenCapture
             regionWidth,
             regionHeight,
             clientOnly,
-            cfg.DiscardBelowPixelCount);
+            cfg.DiscardBelowPixelCount,
+            fastNonBlocking: false,
+            captureBackendOverride: captureBackend,
+            out string resolvedBackend,
+            out string? fallbackReason,
+            out int originX,
+            out int originY,
+            out int postClampOffsetX,
+            out int postClampOffsetY,
+            out int baseContainerWidth,
+            out int baseContainerHeight);
 
         if (rawBitmap == null)
         {
             return null;
         }
 
-        return EncodeBitmapToBytes(rawBitmap, cfg, out _, out _, out mimeType);
+        Bitmap encodeSource = rawBitmap;
+        Bitmap? cursorOverlayBitmap = null;
+        bool cursorDrawn = false;
+        try
+        {
+            if (cfg.DrawCursor)
+            {
+                cursorOverlayBitmap = CursorService.CopyAndDrawCursorOverlay(
+                    rawBitmap,
+                    originX,
+                    originY,
+                    out cursorDrawn);
+                encodeSource = cursorOverlayBitmap;
+            }
+
+            int capW = encodeSource.Width;
+            int capH = encodeSource.Height;
+            byte[] encoded = EncodeBitmapToBytes(encodeSource, cfg, out int finalWidth, out int finalHeight, out mimeType);
+            var (scaleX, scaleY) = CoordinateTransform.ComputeScale(capW, capH, finalWidth, finalHeight);
+
+            if (TryResolveWindowProcessIdentity(hwnd, out int resolvedPid, out long creationFileTime))
+            {
+                var basis = new CaptureCoordinateBasis(
+                    BaseSpace: clientOnly ? "client" : "window",
+                    RegionOffsetX: postClampOffsetX,
+                    RegionOffsetY: postClampOffsetY,
+                    CaptureWidth: capW,
+                    CaptureHeight: capH,
+                    ImageWidth: finalWidth,
+                    ImageHeight: finalHeight,
+                    BasisContainerWidth: baseContainerWidth > 0 ? baseContainerWidth : capW,
+                    BasisContainerHeight: baseContainerHeight > 0 ? baseContainerHeight : capH);
+                CoordinateTransform.RecordBasis(resolvedPid, hwnd, creationFileTime, basis);
+            }
+
+            metadata = new ScreenCaptureMetadata(
+                CaptureWidth: capW,
+                CaptureHeight: capH,
+                ImageWidth: finalWidth,
+                ImageHeight: finalHeight,
+                ScaleX: scaleX,
+                ScaleY: scaleY,
+                CaptureBackend: resolvedBackend,
+                CaptureBackendFallbackReason: fallbackReason,
+                CursorDrawn: cursorDrawn,
+                PostClampRegionOffsetX: postClampOffsetX,
+                PostClampRegionOffsetY: postClampOffsetY,
+                OriginX: originX,
+                OriginY: originY);
+
+            return encoded;
+        }
+        finally
+        {
+            cursorOverlayBitmap?.Dispose();
+        }
     }
 
     /// <summary>

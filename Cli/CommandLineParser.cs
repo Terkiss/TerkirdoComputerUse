@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TerkirdoComputer.Core;
@@ -10,7 +11,7 @@ namespace TerkirdoComputer.Cli;
 
 public static class CommandLineParser
 {
-    public const string Version = "2.1.0";
+    public const string Version = BuildInfo.Version;
 
     public static int Run(string[] args, TextReader stdin, TextWriter stdout, TextWriter stderr)
     {
@@ -57,7 +58,16 @@ public static class CommandLineParser
                     return RunListApps(args[1..], stdout, stderr);
 
                 case "snapshot":
+                case "get-state":
+                case "get_state":
                     return RunSnapshot(args[1..], stdout, stderr);
+
+                case "cursor-state":
+                case "cursor_state":
+                    return RunCursorState(args[1..], stdout, stderr);
+
+                case "daemon":
+                    return RunDaemon(args[1..], stdout, stderr);
 
                 case "call":
                     return RunCall(args[1..], stdout, stderr);
@@ -88,6 +98,7 @@ public static class CommandLineParser
                     return RunWindow(args[1..], stdout, stderr);
 
                 case "screen":
+                case "screenshot":
                     return RunScreen(args[1..], stdout, stderr);
 
                 case "follow-trajectory":
@@ -172,6 +183,7 @@ public static class CommandLineParser
                 ok = true,
                 platform = "windows",
                 version = Version,
+                suite = BuildInfo.SuiteLabel,
                 elevated,
                 displayWidth = screenWidth,
                 displayHeight = screenHeight,
@@ -185,6 +197,7 @@ public static class CommandLineParser
         }
 
         stdout.WriteLine("Windows runtime: UI Automation and Win32 window-message bridge are available when this process runs in the signed-in desktop session.");
+        stdout.WriteLine($"  - Suite: {BuildInfo.SuiteLabel} (v{Version})");
         stdout.WriteLine($"  - Process Elevation: {(elevated ? "Elevated (Administrator)" : "Standard User")}");
         stdout.WriteLine($"  - Display Resolution: {screenWidth}x{screenHeight}");
         stdout.WriteLine($"  - DPI Awareness: {(dpiPerMonitor ? "Per-Monitor V2" : "System")}");
@@ -304,6 +317,7 @@ public static class CommandLineParser
     private static int RunSnapshot(string[] args, TextWriter stdout, TextWriter stderr)
     {
         string app = "";
+        int? pid = null;
         int? textLimit = null;
         bool textLimitMax = false;
         int? maxTreeNodes = null;
@@ -312,12 +326,25 @@ public static class CommandLineParser
         bool includeScreenshot = true;
         bool clientOnly = false;
         bool ensureFreshAfterFocus = false;
+        bool? includeCursor = null;
+        bool? drawCursor = null;
+        string? captureBackend = null;
 
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i];
             switch (arg)
             {
+                case "--pid":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int sp) || sp <= 0)
+                    {
+                        stderr.WriteLine("--pid requires a positive integer");
+                        return 1;
+                    }
+                    pid = sp;
+                    break;
+
                 case "--text-limit":
                     i++;
                     if (i >= args.Length)
@@ -402,6 +429,44 @@ public static class CommandLineParser
                     }
                     break;
 
+                case "--include-cursor":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool parsedIc))
+                    {
+                        i++;
+                        includeCursor = parsedIc;
+                    }
+                    else
+                    {
+                        includeCursor = true;
+                    }
+                    break;
+
+                case "--no-cursor":
+                    includeCursor = false;
+                    break;
+
+                case "--draw-cursor":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool parsedDc))
+                    {
+                        i++;
+                        drawCursor = parsedDc;
+                    }
+                    else
+                    {
+                        drawCursor = true;
+                    }
+                    break;
+
+                case "--capture-backend":
+                    i++;
+                    if (i >= args.Length || string.IsNullOrWhiteSpace(args[i]))
+                    {
+                        stderr.WriteLine("--capture-backend requires a value (auto|wgc|dxgi|print_window)");
+                        return 1;
+                    }
+                    captureBackend = args[i];
+                    break;
+
                 default:
                     if (arg.StartsWith('-'))
                     {
@@ -418,7 +483,7 @@ public static class CommandLineParser
             }
         }
 
-        if (string.IsNullOrEmpty(app))
+        if (string.IsNullOrEmpty(app) && !pid.HasValue)
         {
             stderr.WriteLine("snapshot requires an app name, process name, window title, or pid");
             return 1;
@@ -432,17 +497,21 @@ public static class CommandLineParser
 
         var toolArgs = new Dictionary<string, object?>
         {
-            ["app"] = app,
             ["include_ax"] = includeAx,
             ["include_screenshot"] = includeScreenshot,
             ["client_only"] = clientOnly,
             ["ensure_fresh_after_focus"] = ensureFreshAfterFocus
         };
+        if (!string.IsNullOrEmpty(app)) toolArgs["app"] = app;
+        if (pid.HasValue) toolArgs["pid"] = pid.Value;
         if (textLimitMax) toolArgs["text_limit"] = "max";
         else if (textLimit.HasValue) toolArgs["text_limit"] = textLimit.Value;
 
         if (maxTreeNodes.HasValue) toolArgs["max_tree_nodes"] = maxTreeNodes.Value;
         if (maxTreeDepth.HasValue) toolArgs["max_tree_depth"] = maxTreeDepth.Value;
+        if (includeCursor.HasValue) toolArgs["include_cursor"] = includeCursor.Value;
+        if (drawCursor.HasValue) toolArgs["draw_cursor"] = drawCursor.Value;
+        if (!string.IsNullOrWhiteSpace(captureBackend)) toolArgs["capture_backend"] = captureBackend;
 
         using (var automation = new AutomationService())
         {
@@ -457,6 +526,192 @@ public static class CommandLineParser
         }
 
         return 0;
+    }
+
+    private static int RunCursorState(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string? app = null;
+        int? pid = null;
+        string? display = null;
+        string? coordinateSpace = null;
+        bool jsonOutput = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            switch (arg)
+            {
+                case "--pid":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int p) || p <= 0)
+                    {
+                        stderr.WriteLine("--pid requires a positive integer");
+                        return 1;
+                    }
+                    pid = p;
+                    break;
+
+                case "--app":
+                    i++;
+                    if (i >= args.Length || string.IsNullOrWhiteSpace(args[i]))
+                    {
+                        stderr.WriteLine("--app requires a value");
+                        return 1;
+                    }
+                    app = args[i];
+                    break;
+
+                case "--display":
+                    i++;
+                    if (i >= args.Length || string.IsNullOrWhiteSpace(args[i]))
+                    {
+                        stderr.WriteLine("--display requires a value");
+                        return 1;
+                    }
+                    display = args[i];
+                    break;
+
+                case "--coordinate-space":
+                    i++;
+                    if (i >= args.Length || string.IsNullOrWhiteSpace(args[i]))
+                    {
+                        stderr.WriteLine("--coordinate-space requires a value (window|client|screen|image|normalized|vlm1000)");
+                        return 1;
+                    }
+                    coordinateSpace = args[i];
+                    break;
+
+                case "--json":
+                    jsonOutput = true;
+                    break;
+
+                default:
+                    if (arg.StartsWith('-'))
+                    {
+                        stderr.WriteLine($"unknown cursor-state option: {arg}");
+                        return 1;
+                    }
+                    if (!string.IsNullOrEmpty(app))
+                    {
+                        stderr.WriteLine("cursor-state accepts at most one app target");
+                        return 1;
+                    }
+                    app = arg;
+                    break;
+            }
+        }
+
+        using var automation = new AutomationService();
+        var cursor = automation.GetCursorState(app, pid, display, coordinateSpace);
+
+        if (jsonOutput)
+        {
+            stdout.WriteLine(JsonSerializer.Serialize(cursor, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+
+        string xText = cursor.X.ToString("0.###", CultureInfo.InvariantCulture);
+        string yText = cursor.Y.ToString("0.###", CultureInfo.InvariantCulture);
+        string targetSuffix = pid.HasValue
+            ? $" pid={pid.Value}"
+            : (!string.IsNullOrWhiteSpace(app) ? $" app={app}" : string.Empty);
+
+        stdout.WriteLine($"cursor ({xText},{yText}) {cursor.CoordinateSpace} mode={cursor.Mode} shape={cursor.Shape}{targetSuffix}");
+        return 0;
+    }
+
+    private static int RunDaemon(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        const string usage = "Usage: daemon <status|stop|restart> [--port <1..65535>] [--timeout-ms <ms>=100+] [--force] [--json]";
+
+        if (args.Length == 0)
+        {
+            stderr.WriteLine(usage);
+            return DaemonExitCodes.Usage;
+        }
+
+        string sub = args[0].ToLowerInvariant();
+        if (sub is not ("status" or "stop" or "restart"))
+        {
+            stderr.WriteLine($"unknown daemon subcommand: {args[0]}\n{usage}");
+            return DaemonExitCodes.Usage;
+        }
+
+        int? port = null;
+        int timeoutMs = 5000;
+        bool force = false;
+        bool jsonOutput = false;
+
+        for (int i = 1; i < args.Length; i++)
+        {
+            string arg = args[i];
+            switch (arg)
+            {
+                case "--port":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int p) || p < 1 || p > 65535)
+                    {
+                        stderr.WriteLine($"--port requires an integer between 1 and 65535\n{usage}");
+                        return DaemonExitCodes.Usage;
+                    }
+                    port = p;
+                    break;
+
+                case "--timeout-ms":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int tm) || tm < 100)
+                    {
+                        stderr.WriteLine($"--timeout-ms requires an integer >= 100\n{usage}");
+                        return DaemonExitCodes.Usage;
+                    }
+                    timeoutMs = tm;
+                    break;
+
+                case "--force":
+                    force = true;
+                    break;
+
+                case "--json":
+                    jsonOutput = true;
+                    break;
+
+                default:
+                    stderr.WriteLine($"unknown daemon option: {arg}\n{usage}");
+                    return DaemonExitCodes.Usage;
+            }
+        }
+
+        var service = new DaemonControlService();
+        DaemonCommandResult result = sub switch
+        {
+            "status" => service.GetStatusAsync(port, timeoutMs).GetAwaiter().GetResult(),
+            "stop" => service.StopAsync(port, timeoutMs, force).GetAwaiter().GetResult(),
+            "restart" => service.RestartAsync(port, timeoutMs, force).GetAwaiter().GetResult(),
+            _ => throw new InvalidOperationException($"Unsupported daemon subcommand: {sub}")
+        };
+
+        if (jsonOutput)
+        {
+            stdout.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+            }));
+        }
+        else
+        {
+            var details = new List<string>();
+            if (!string.IsNullOrWhiteSpace(result.State)) details.Add($"state={result.State}");
+            if (result.Pid.HasValue) details.Add($"pid={result.Pid.Value}");
+            if (result.Port.HasValue) details.Add($"port={result.Port.Value}");
+            if (!string.IsNullOrWhiteSpace(result.Version)) details.Add($"version={result.Version}");
+            string line = details.Count > 0
+                ? $"{result.Message} ({string.Join(", ", details)})"
+                : result.Message;
+            (result.Ok ? stdout : stderr).WriteLine(line);
+        }
+
+        return result.ExitCode;
     }
 
     private static bool TryParseCliBool(string raw, out bool value)
@@ -834,6 +1089,9 @@ public static class CommandLineParser
         string? format = null;
         int? maxDimension = null;
         bool ensureFreshAfterFocus = false;
+        string? captureBackend = null;
+        bool? drawCursor = null;
+        bool includeCursor = true;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -843,7 +1101,7 @@ public static class CommandLineParser
                     display = args[++i];
                     break;
                 case "--x" when i + 1 < args.Length:
-                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double px))
+                    if (!double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out double px))
                     {
                         stderr.WriteLine("--x requires a valid number");
                         return 1;
@@ -851,7 +1109,7 @@ public static class CommandLineParser
                     x = px;
                     break;
                 case "--y" when i + 1 < args.Length:
-                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double py))
+                    if (!double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out double py))
                     {
                         stderr.WriteLine("--y requires a valid number");
                         return 1;
@@ -859,7 +1117,7 @@ public static class CommandLineParser
                     y = py;
                     break;
                 case "--width" when i + 1 < args.Length:
-                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double pw))
+                    if (!double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out double pw))
                     {
                         stderr.WriteLine("--width requires a valid number");
                         return 1;
@@ -867,7 +1125,7 @@ public static class CommandLineParser
                     width = pw;
                     break;
                 case "--height" when i + 1 < args.Length:
-                    if (!double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ph))
+                    if (!double.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out double ph))
                     {
                         stderr.WriteLine("--height requires a valid number");
                         return 1;
@@ -896,6 +1154,40 @@ public static class CommandLineParser
                         ensureFreshAfterFocus = true;
                     }
                     break;
+                case "--include-cursor":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool icScr))
+                    {
+                        i++;
+                        includeCursor = icScr;
+                    }
+                    else
+                    {
+                        includeCursor = true;
+                    }
+                    break;
+                case "--no-cursor":
+                    includeCursor = false;
+                    break;
+                case "--draw-cursor":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool dcScr))
+                    {
+                        i++;
+                        drawCursor = dcScr;
+                    }
+                    else
+                    {
+                        drawCursor = true;
+                    }
+                    break;
+                case "--capture-backend":
+                    i++;
+                    if (i >= args.Length || string.IsNullOrWhiteSpace(args[i]))
+                    {
+                        stderr.WriteLine("--capture-backend requires a value (auto|wgc|dxgi|print_window)");
+                        return 1;
+                    }
+                    captureBackend = args[i];
+                    break;
                 default:
                     stderr.WriteLine($"unknown screen option: {args[i]}");
                     return 1;
@@ -904,7 +1196,18 @@ public static class CommandLineParser
 
         try
         {
-            var snapshot = ScreenCapture.CaptureScreen(display, x, y, width, height, format, maxDimension, ensureFreshAfterFocus);
+            var snapshot = ScreenCapture.CaptureScreen(
+                display,
+                x,
+                y,
+                width,
+                height,
+                format,
+                maxDimension,
+                ensureFreshAfterFocus,
+                captureBackend,
+                drawCursor,
+                includeCursor);
             stdout.WriteLine(JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true }));
             return 0;
         }
@@ -927,6 +1230,8 @@ public static class CommandLineParser
         string? mouseButton = null;
         bool holdButton = false;
         string? humanize = null;
+        int? imageWidth = null;
+        int? imageHeight = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -969,6 +1274,24 @@ public static class CommandLineParser
                 case "--humanize" when i + 1 < args.Length:
                     humanize = args[++i];
                     break;
+                case "--image-width":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int tw) || tw <= 0)
+                    {
+                        stderr.WriteLine("--image-width requires a positive integer");
+                        return 1;
+                    }
+                    imageWidth = tw;
+                    break;
+                case "--image-height":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int th) || th <= 0)
+                    {
+                        stderr.WriteLine("--image-height requires a positive integer");
+                        return 1;
+                    }
+                    imageHeight = th;
+                    break;
                 case "--hold-button":
                     if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool hb))
                     {
@@ -992,7 +1315,7 @@ public static class CommandLineParser
 
         if (string.IsNullOrWhiteSpace(rawWp))
         {
-            stderr.WriteLine("Usage: follow-trajectory --waypoints '<json-array>' [--app <name|pid:N>] [--pid <N>] [--interval-ms <ms>] [--coordinate-space <client|window|screen>] [--method <hardware|app_post|stealth>] [--humanize <none|subtle|natural|fast>] [--hold-button]");
+            stderr.WriteLine("Usage: follow-trajectory --waypoints '<json-array>' [--app <name|pid:N>] [--pid <N>] [--interval-ms <ms>] [--coordinate-space <window|client|screen|image|normalized|vlm1000>] [--image-width <N>] [--image-height <N>] [--method <hardware|app_post|stealth>] [--humanize <none|subtle|natural|fast>] [--hold-button]");
             return 1;
         }
 
@@ -1009,6 +1332,8 @@ public static class CommandLineParser
         if (!string.IsNullOrEmpty(method)) toolArgs["method"] = method;
         if (!string.IsNullOrEmpty(mouseButton)) toolArgs["mouse_button"] = mouseButton;
         if (!string.IsNullOrEmpty(humanize)) toolArgs["humanize"] = humanize;
+        if (imageWidth.HasValue) toolArgs["image_width"] = imageWidth.Value;
+        if (imageHeight.HasValue) toolArgs["image_height"] = imageHeight.Value;
 
         using var automation = new AutomationService();
         var handlers = new ToolHandlers(automation);
@@ -1041,6 +1366,8 @@ public static class CommandLineParser
         bool? ensureFreshAfterFocus = null;
         int? handoffGraceMs = null;
         string? handoffReleaseKeysJson = null;
+        int? imageWidth = null;
+        int? imageHeight = null;
         string? argsJson = null;
         string? argsFile = null;
 
@@ -1147,6 +1474,24 @@ public static class CommandLineParser
                 case "--handoff-release-keys" when i + 1 < args.Length:
                     handoffReleaseKeysJson = args[++i];
                     break;
+                case "--image-width":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int tsw) || tsw <= 0)
+                    {
+                        stderr.WriteLine("--image-width requires a positive integer");
+                        return 1;
+                    }
+                    imageWidth = tsw;
+                    break;
+                case "--image-height":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int tsh) || tsh <= 0)
+                    {
+                        stderr.WriteLine("--image-height requires a positive integer");
+                        return 1;
+                    }
+                    imageHeight = tsh;
+                    break;
                 case "--args" when i + 1 < args.Length:
                     argsJson = args[++i];
                     break;
@@ -1206,6 +1551,8 @@ public static class CommandLineParser
         if (ensureFreshAfterFocus.HasValue) toolArgs["ensure_fresh_after_focus"] = ensureFreshAfterFocus.Value;
         if (handoffGraceMs.HasValue) toolArgs["handoff_grace_ms"] = handoffGraceMs.Value;
         if (!string.IsNullOrEmpty(handoffReleaseKeysJson)) toolArgs["handoff_release_keys"] = handoffReleaseKeysJson;
+        if (imageWidth.HasValue) toolArgs["image_width"] = imageWidth.Value;
+        if (imageHeight.HasValue) toolArgs["image_height"] = imageHeight.Value;
 
         using var automation = new AutomationService();
         var handlers = new ToolHandlers(automation);
@@ -1231,6 +1578,9 @@ public static class CommandLineParser
         string? argsJson = null;
         string? argsFile = null;
         bool? ensureFreshAfterFocus = null;
+        bool? includeCursor = null;
+        int? imageWidth = null;
+        int? imageHeight = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -1276,6 +1626,38 @@ public static class CommandLineParser
                         ensureFreshAfterFocus = true;
                     }
                     break;
+                case "--include-cursor":
+                    if (i + 1 < args.Length && TryParseCliBool(args[i + 1], out bool icPrb))
+                    {
+                        i++;
+                        includeCursor = icPrb;
+                    }
+                    else
+                    {
+                        includeCursor = true;
+                    }
+                    break;
+                case "--no-cursor":
+                    includeCursor = false;
+                    break;
+                case "--image-width":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int pwPrb) || pwPrb <= 0)
+                    {
+                        stderr.WriteLine("--image-width requires a positive integer");
+                        return 1;
+                    }
+                    imageWidth = pwPrb;
+                    break;
+                case "--image-height":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int phPrb) || phPrb <= 0)
+                    {
+                        stderr.WriteLine("--image-height requires a positive integer");
+                        return 1;
+                    }
+                    imageHeight = phPrb;
+                    break;
                 default:
                     stderr.WriteLine($"unknown probe option: {args[i]}");
                     return 1;
@@ -1303,6 +1685,9 @@ public static class CommandLineParser
         if (!string.IsNullOrEmpty(pointsJson)) toolArgs["points"] = pointsJson;
         if (!string.IsNullOrEmpty(regionsJson)) toolArgs["regions"] = regionsJson;
         if (ensureFreshAfterFocus.HasValue) toolArgs["ensure_fresh_after_focus"] = ensureFreshAfterFocus.Value;
+        if (includeCursor.HasValue) toolArgs["include_cursor"] = includeCursor.Value;
+        if (imageWidth.HasValue) toolArgs["image_width"] = imageWidth.Value;
+        if (imageHeight.HasValue) toolArgs["image_height"] = imageHeight.Value;
 
         using var automation = new AutomationService();
         var handlers = new ToolHandlers(automation);
@@ -1330,6 +1715,8 @@ public static class CommandLineParser
         string? matchMode = null;
         int? consecutiveHits = null;
         string? onMatchJson = null;
+        int? imageWidth = null;
+        int? imageHeight = null;
         string? argsJson = null;
         string? argsFile = null;
 
@@ -1390,6 +1777,24 @@ public static class CommandLineParser
                 case "--on-match" when i + 1 < args.Length:
                     onMatchJson = args[++i];
                     break;
+                case "--image-width":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int ww) || ww <= 0)
+                    {
+                        stderr.WriteLine("--image-width requires a positive integer");
+                        return 1;
+                    }
+                    imageWidth = ww;
+                    break;
+                case "--image-height":
+                    i++;
+                    if (i >= args.Length || !int.TryParse(args[i], out int wh) || wh <= 0)
+                    {
+                        stderr.WriteLine("--image-height requires a positive integer");
+                        return 1;
+                    }
+                    imageHeight = wh;
+                    break;
                 case "--args" when i + 1 < args.Length:
                     argsJson = args[++i];
                     break;
@@ -1427,6 +1832,8 @@ public static class CommandLineParser
         if (!string.IsNullOrEmpty(matchMode)) toolArgs["match_mode"] = matchMode;
         if (consecutiveHits.HasValue) toolArgs["consecutive_hits"] = consecutiveHits.Value;
         if (!string.IsNullOrEmpty(onMatchJson)) toolArgs["on_match"] = onMatchJson;
+        if (imageWidth.HasValue) toolArgs["image_width"] = imageWidth.Value;
+        if (imageHeight.HasValue) toolArgs["image_height"] = imageHeight.Value;
 
         using var automation = new AutomationService();
         var handlers = new ToolHandlers(automation);
@@ -1687,7 +2094,14 @@ public static class CommandLineParser
             case "call":
                 return "Usage:\n  open-computer-use.exe call <tool> [--args '<json-object>']\n  open-computer-use.exe call --calls '<json-array>'\n\nThe JSON array form keeps all calls in one process so element_index state can be reused.\n";
             case "snapshot":
-                return "Usage:\n  open-computer-use.exe snapshot [--text-limit <positive-int|max>] [--max-tree-nodes <positive-int>] [--max-tree-depth <positive-int>] [--include-ax <true|false>] [--include-screenshot <true|false>] <app>\n\nPrint the current Windows UI Automation snapshot for the target app.\n";
+            case "get-state":
+            case "get_state":
+                return "Usage:\n  open-computer-use.exe snapshot [--pid <N>] [--text-limit <positive-int|max>] [--max-tree-nodes <positive-int>] [--max-tree-depth <positive-int>] [--include-ax <true|false>] [--include-screenshot <true|false>] [--client-only] [--ensure-fresh-after-focus] [--include-cursor [<true|false>] | --no-cursor] [--draw-cursor [<true|false>]] [--capture-backend <auto|wgc|dxgi|print_window>] [<app>]\n\nPrint the current Windows UI Automation snapshot for the target app.\n";
+            case "cursor-state":
+            case "cursor_state":
+                return "Usage:\n  open-computer-use.exe cursor-state [<app>] [--pid <N>] [--app <q>] [--display <d>] [--coordinate-space <window|client|screen|image|normalized|vlm1000>] [--json]\n\nQuery live OS cursor position, mode (ui|locked3d|hidden), and shape in any coordinate space.\n";
+            case "daemon":
+                return "Usage:\n  open-computer-use.exe daemon <status|stop|restart> [--port <1..65535>] [--timeout-ms <ms>=100+] [--force] [--json]\n\nInspect, gracefully stop, or restart the authenticated loopback TerkirdoComputer daemon.\n  Exit codes: 0=ok, 1=error, 2=usage, 3=not running, 4=auth/identity mismatch.\n";
             case "config":
                 return "Usage:\n  open-computer-use.exe config [list [--json] | path | get <key> | set <key> <value> | reset [<key>]]\n\nRead or modify persistent Open Computer Use configuration.\n";
             case "install-skill":
@@ -1697,23 +2111,24 @@ public static class CommandLineParser
             case "window":
                 return "Usage:\n  open-computer-use.exe window <app> <action> [--pid <n>] [--x <n>] [--y <n>] [--width <n>] [--height <n>]\n\nManage application window state and position.\n";
             case "screen":
-                return "Usage:\n  open-computer-use.exe screen [--display <id>] [--x <n> --y <n> --width <n> --height <n>] [--format <png|jpg>] [--max-dimension <n>]\n\nCapture screenshot of all displays, a specific display, or an ROI sub-region.\n";
+            case "screenshot":
+                return "Usage:\n  open-computer-use.exe screen [--display <id>] [--x <n> --y <n> --width <n> --height <n>] [--format <png|jpg>] [--max-dimension <n>] [--ensure-fresh-after-focus] [--include-cursor [<true|false>] | --no-cursor] [--draw-cursor [<true|false>]] [--capture-backend <auto|wgc|dxgi|print_window>]\n\nCapture screenshot of all displays, a specific display, or an ROI sub-region.\n";
             case "release-inputs":
             case "release_inputs":
                 return "Usage:\n  open-computer-use.exe release-inputs\n\nImmediately release all held keyboard keys, held mouse buttons, and stuck modifiers.\n";
             case "follow-trajectory":
             case "trajectory":
-                return "Usage:\n  open-computer-use.exe follow-trajectory --waypoints '<json>' [--app <name|pid:N>] [--pid <N>] [--interval-ms <ms>] [--coordinate-space <client|window|screen>] [--method <hardware|app_post|stealth>] [--hold-button] [--humanize <none|subtle|natural|fast>]\n\nPlay a continuous 60Hz-120Hz monotonic QPC cursor trajectory.\n";
+                return "Usage:\n  open-computer-use.exe follow-trajectory --waypoints '<json>' [--app <name|pid:N>] [--pid <N>] [--interval-ms <ms>] [--coordinate-space <window|client|screen|image|normalized|vlm1000>] [--image-width <N>] [--image-height <N>] [--method <hardware|app_post|stealth>] [--hold-button] [--humanize <none|subtle|natural|fast>]\n\nPlay a continuous 60Hz-120Hz monotonic QPC cursor trajectory.\n";
             case "timeslices":
             case "execute-timeslices":
             case "execute_timeslices":
-                return "Usage:\n  open-computer-use.exe timeslices --slices '<json>' [--app <name|pid:N>] [--pid <N>] [--slice-ms <8..1000>] [--tap-ms <ms>] [--total-delta-x <px>] [--total-delta-y <px>] [--focus-policy <abort|pause_and_resume>] [--focus-timeout-ms <100..30000>] [--allow-same-pid <true|false>] [--ensure-fresh-after-focus] [--handoff-grace-ms <0..2000>] [--method <hardware|app_post|stealth>]\n\nExecute stateful QPC-scheduled multi-input timeslices with Set-Diff continuity, FocusInterlock, and Ctrl+F12 PanicBrake safety.\n";
+                return "Usage:\n  open-computer-use.exe timeslices --slices '<json>' [--app <name|pid:N>] [--pid <N>] [--slice-ms <8..1000>] [--tap-ms <ms>] [--total-delta-x <px>] [--total-delta-y <px>] [--coordinate-space <window|client|screen|image|normalized|vlm1000>] [--image-width <N>] [--image-height <N>] [--focus-policy <abort|pause_and_resume>] [--focus-timeout-ms <100..30000>] [--allow-same-pid <true|false>] [--ensure-fresh-after-focus] [--handoff-grace-ms <0..2000>] [--method <hardware|app_post|stealth>]\n\nExecute stateful QPC-scheduled multi-input timeslices with Set-Diff continuity, FocusInterlock, and Ctrl+F12 PanicBrake safety.\n";
             case "probe-screen":
             case "probe":
-                return "Usage:\n  open-computer-use.exe probe-screen [--app <name|pid:N>] [--pid <N>] [--display <id>] [--coordinate-space <client|window|screen>] [--points '<json>'] [--regions '<json>']\n\nRun sub-millisecond pixel, FNV-1a region hash, and centroid sensing.\n";
+                return "Usage:\n  open-computer-use.exe probe-screen [--app <name|pid:N>] [--pid <N>] [--display <id>] [--coordinate-space <window|client|screen|image|normalized|vlm1000>] [--image-width <N>] [--image-height <N>] [--include-cursor [<true|false>] | --no-cursor] [--points '<json>'] [--regions '<json>']\n\nRun sub-millisecond pixel, FNV-1a region hash, and centroid sensing.\n";
             case "wait-for":
             case "wait_for":
-                return "Usage:\n  open-computer-use.exe wait-for [--app <name|pid:N>] [--pid <N>] [--display <id>] [--coordinate-space <client|window|screen>] [--points '<json>'] [--regions '<json>'] [--poll-hz <1..240>] [--timeout-ms <10..60000>] [--match-mode <all|any>] [--consecutive-hits <1..10>] [--on-match '<json>']\n\nPoll low-level pixel, FNV-1a region hash, and centroid signals at up to 240Hz (120Hz default) with optional <2ms in-process reaction.\n";
+                return "Usage:\n  open-computer-use.exe wait-for [--app <name|pid:N>] [--pid <N>] [--display <id>] [--coordinate-space <window|client|screen|image|normalized|vlm1000>] [--image-width <N>] [--image-height <N>] [--points '<json>'] [--regions '<json>'] [--poll-hz <1..240>] [--timeout-ms <10..60000>] [--match-mode <all|any>] [--consecutive-hits <1..10>] [--on-match '<json>']\n\nPoll low-level pixel, FNV-1a region hash, and centroid signals at up to 240Hz (120Hz default) with optional <2ms in-process reaction.\n";
             case "shared-frame":
             case "shared_frame":
             case "manage-shared-frame":
@@ -1724,7 +2139,7 @@ public static class CommandLineParser
             case "close":
                 return "Usage:\n  open-computer-use.exe close <app> [--pid <n>] [--force] [--timeout <ms>]\n\nClose an application gracefully or forcefully.\n";
             default:
-                return @"Open Computer Use for Windows
+                return $@"Open Computer Use for Windows (TerkirdoComputer v{Version} — {BuildInfo.SuiteLabel})
 
 Usage:
   open-computer-use.exe [command] [options]
@@ -1732,9 +2147,11 @@ Usage:
 Commands:
   mcp                  Start the stdio MCP server.
   serve                Start the REST + Full-Duplex WebSocket (/ws/control) daemon (Default: http://127.0.0.1:5005).
+  daemon               Inspect, stop, or restart the local daemon (daemon status|stop|restart).
   doctor               Print Windows runtime notes.
   list-apps [--json]   Print running apps with top-level windows (structured JSON with --json).
   snapshot <app>       Print the current UI Automation snapshot for an app.
+  cursor-state         Query live OS cursor position, mode (ui|locked3d|hidden), and shape.
   call <tool>          Call one tool, or run a JSON array of tool calls.
   clipboard            Get or set the Windows clipboard (text/image/paste).
   window               Manage application window (focus, minimize, maximize, restore, move, resize).
